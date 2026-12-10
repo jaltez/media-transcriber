@@ -41,6 +41,12 @@ export const configSchema = z.object({
   // Backend-specific config
   openaiApiKey: z.string().optional(),
   localWhisperCommand: z.string().optional(),
+  /** Local model file for backends that load one (transcribe-cpp); replaces any search or download */
+  modelPath: z.string().optional(),
+  /** Cohere Transcribe output: fillers and repetitions kept (`verbatim`) or removed (`clean`) */
+  transcriptStyle: z.enum(["verbatim", "clean"]).default("clean"),
+  /** Spoken language hint (ISO 639-1) for models that take one; unset lets the model detect it */
+  language: z.string().trim().min(1).optional(),
 });
 
 export type Config = z.infer<typeof configSchema>;

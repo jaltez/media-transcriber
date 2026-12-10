@@ -1,5 +1,5 @@
 import { execa } from "execa";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import type { TranscriptionBackend, TranscribeOptions } from "./types.js";
@@ -10,13 +10,7 @@ import {
   type ParakeetCommandSpec,
 } from "../deps/parakeet.js";
 import { invalidateProbeCache, PROBE_CACHE_KEYS } from "../deps/cache.js";
-import { buildSrtFromSegments, type TimedTextSegment } from "../pipeline/transcript-merger.js";
-
-interface ParakeetOutput {
-  text?: string;
-  segments?: TimedTextSegment[];
-  device?: string;
-}
+import { writeTranscriptOutputs, type TranscriptPayload } from "./transcript-output.js";
 
 /**
  * Local NVIDIA Parakeet backend. Runs Parakeet TDT models through NVIDIA
@@ -118,33 +112,14 @@ export class ParakeetBackend implements TranscriptionBackend {
       );
     }
 
-    let payload: ParakeetOutput;
+    let payload: TranscriptPayload;
     try {
-      payload = JSON.parse(await readFile(resultPath, "utf-8")) as ParakeetOutput;
+      payload = JSON.parse(await readFile(resultPath, "utf-8")) as TranscriptPayload;
     } finally {
       await rm(resultPath, { force: true });
     }
 
-    const text = (payload.text ?? "").trim();
-    const segments = payload.segments ?? [];
-    const wantTxt = outputFormats.includes("txt");
-    const wantSrt = outputFormats.includes("srt");
-
-    const txtPath = wantTxt && text ? join(outputDir, `${stem}.txt`) : null;
-    if (txtPath) {
-      await writeFile(txtPath, text + "\n", "utf-8");
-    }
-
-    const srtPath = wantSrt && segments.length > 0 ? join(outputDir, `${stem}.srt`) : null;
-    if (srtPath) {
-      await writeFile(srtPath, buildSrtFromSegments(segments), "utf-8");
-    }
-
-    return {
-      txtFile: txtPath,
-      srtFile: srtPath,
-      partNumber: 0,
-    };
+    return writeTranscriptOutputs(payload, { outputDir, stem, outputFormats });
   }
 
   supportedModels(): string[] {

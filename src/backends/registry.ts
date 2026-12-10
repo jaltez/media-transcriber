@@ -6,6 +6,7 @@ import { FasterWhisperBackend } from "./faster-whisper.js";
 import { WhisperCppBackend } from "./whisper-cpp.js";
 import { GraniteBackend } from "./granite.js";
 import { VoxtralBackend } from "./voxtral.js";
+import { TranscribeCppBackend } from "./transcribe-cpp.js";
 
 const backends = new Map<string, TranscriptionBackend>();
 
@@ -32,5 +33,6 @@ export function registerBuiltinBackends(): void {
   registerBackend(new ParakeetBackend());
   registerBackend(new GraniteBackend());
   registerBackend(new VoxtralBackend());
+  registerBackend(new TranscribeCppBackend());
   registerBackend(new WhisperApiBackend());
 }

@@ -14,6 +14,7 @@ import {
   describeProgressEvent,
   parseProgressLine,
   parseRunOutcome,
+  renderDoctorReport,
 } from "./args.js";
 import {
   formatBytes,
@@ -94,6 +95,8 @@ describe("buildTranscribeArgs", () => {
         ...DEFAULT_TRANSCRIBE_FORM,
         backend: "whisper-api",
         model: "whisper-1",
+        modelPath: "/models/whisper-1.gguf",
+        style: "verbatim",
         preset: "fast",
         formats: "srt",
         outputDir: "/out",
@@ -108,6 +111,8 @@ describe("buildTranscribeArgs", () => {
       "transcribe", "/in/a.wav", "--json",
       "-b", "whisper-api",
       "-m", "whisper-1",
+      "--model-path", "/models/whisper-1.gguf",
+      "--style", "verbatim",
       "--preset", "fast",
       "-f", "srt",
       "/out",
@@ -396,5 +401,34 @@ describe("scanMediaFiles", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("renderDoctorReport", () => {
+  it("lists how each model of a file-based backend resolves", () => {
+    const report = JSON.stringify({
+      ready: true,
+      dependencies: { ffmpeg: { available: true }, ffprobe: { available: true } },
+      backends: [{
+        displayName: "transcribe.cpp",
+        available: true,
+        models: [
+          { model: { id: "cohere-transcribe-2.0" }, status: "size-match" },
+          { model: { id: "cohere-transcribe-2.0-nano" }, status: "download" },
+          { model: { id: "parakeet-ultra" }, status: "error", error: "saved path is gone" },
+        ],
+      }],
+      enhancers: [],
+    });
+    const text = renderDoctorReport(report);
+
+    expect(text).toContain("✓ transcribe.cpp");
+    expect(text).toContain("      cohere-transcribe-2.0\n");
+    expect(text).toContain("      cohere-transcribe-2.0-nano — downloads on first use\n");
+    expect(text).toContain("      parakeet-ultra — saved path is gone\n");
+  });
+
+  it("explains an unreadable report", () => {
+    expect(renderDoctorReport("not json")).toBe("Doctor run failed or produced unreadable output.");
   });
 });

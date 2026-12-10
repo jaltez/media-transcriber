@@ -1,7 +1,7 @@
 import { readdir, cp, rm, mkdir } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
 import { join, extname, basename } from "node:path";
-import type { Config } from "../config/schema.js";
+import { defaultConfig, type Config } from "../config/schema.js";
 import type { TranscriptionBackend } from "../backends/types.js";
 import type {
   FileResult,
@@ -14,7 +14,7 @@ import { getAudioDuration, splitAudio } from "./audio-splitter.js";
 import { getEnhancer, registerBuiltinEnhancers } from "../enhancers/registry.js";
 import { mergeEnhancementReports, runEnhancement } from "../enhancers/chain.js";
 import type { EnhancementReport } from "../types/index.js";
-import { mergeTranscripts } from "./transcript-merger.js";
+import { mergeTranscripts, type TranscriptPart } from "./transcript-merger.js";
 
 export type ProgressCallback = (event: ProgressEvent) => void;
 
@@ -43,6 +43,18 @@ export function calculateSplitPartsForConstraints(
     : 1;
 
   return Math.max(durationParts, sizeParts);
+}
+
+/**
+ * The split threshold that applies to a run: an explicit value wins, otherwise
+ * the backend's own limit decides, and a backend limit always caps the result.
+ */
+export function effectiveSplitThreshold(
+  requested: number | undefined,
+  backendLimit?: number,
+): number {
+  const wanted = requested ?? backendLimit ?? defaultConfig.maxDurationSeconds;
+  return backendLimit === undefined ? wanted : Math.min(wanted, backendLimit);
 }
 
 /**
@@ -236,7 +248,10 @@ async function processFile(
       step: "transcribe",
       message: `${audioFiles.length} part(s), model=${config.whisperModel}, backend=${backend.name}`,
     });
-    const transcriptParts = [];
+    // Parts are equal slices of the converted audio, so each one's start in
+    // the original recording is known exactly; the merge places cues by it.
+    const partDuration = durationSeconds / audioFiles.length;
+    const transcriptParts: TranscriptPart[] = [];
 
     for (let i = 0; i < audioFiles.length; i++) {
       const audioFile = audioFiles[i]!;
@@ -258,9 +273,19 @@ async function processFile(
         device: config.device,
         outputDir: partDir,
         outputFormats: config.outputFormats,
+        onProgress: ({ fraction }) => {
+          onProgress({
+            event: "step_progress",
+            file: filePath,
+            step: "transcribe",
+            current: partNum,
+            total: audioFiles.length,
+            message: `${basename(audioFile)} · ${Math.round(fraction * 100)}%`,
+          });
+        },
       });
 
-      transcriptParts.push({ ...segment, partNumber: partNum });
+      transcriptParts.push({ ...segment, partNumber: partNum, offsetSeconds: (partNum - 1) * partDuration });
     }
     onProgress({
       event: "step_complete",

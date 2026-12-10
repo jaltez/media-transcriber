@@ -28,6 +28,7 @@ export const PROBE_CACHE_KEYS = {
   whisperCpp: "whisper-cpp-v1",
   granite: "granite-v1",
   voxtral: "voxtral-v1",
+  modelsFound: "models-found-v1",
 } as const;
 
 let disabled = false;

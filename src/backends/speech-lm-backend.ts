@@ -1,19 +1,13 @@
 import { execa } from "execa";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import type { TranscriptionBackend, TranscribeOptions } from "./types.js";
 import type { Config } from "../config/schema.js";
 import type { DependencyStatus, TranscriptSegment } from "../types/index.js";
 import type { SpeechLmCommandSpec, SpeechLmStatus } from "../deps/speech-lm.js";
 import { invalidateProbeCache } from "../deps/cache.js";
-import { buildSrtFromSegments, type TimedTextSegment } from "../pipeline/transcript-merger.js";
-
-interface SpeechLmOutput {
-  text?: string;
-  segments?: TimedTextSegment[];
-  device?: string;
-}
+import { writeTranscriptOutputs, type TranscriptPayload } from "./transcript-output.js";
 
 /**
  * Shared runtime for text-only transformers speech-LM backends (Granite,
@@ -126,33 +120,14 @@ export abstract class SpeechLmBackend implements TranscriptionBackend {
       );
     }
 
-    let payload: SpeechLmOutput;
+    let payload: TranscriptPayload;
     try {
-      payload = JSON.parse(await readFile(resultPath, "utf-8")) as SpeechLmOutput;
+      payload = JSON.parse(await readFile(resultPath, "utf-8")) as TranscriptPayload;
     } finally {
       await rm(resultPath, { force: true });
     }
 
-    const text = (payload.text ?? "").trim();
-    const segments = payload.segments ?? [];
-    const wantTxt = outputFormats.includes("txt");
-    const wantSrt = outputFormats.includes("srt");
-
-    const txtPath = wantTxt && text ? join(outputDir, `${stem}.txt`) : null;
-    if (txtPath) {
-      await writeFile(txtPath, text + "\n", "utf-8");
-    }
-
-    const srtPath = wantSrt && segments.length > 0 ? join(outputDir, `${stem}.srt`) : null;
-    if (srtPath) {
-      await writeFile(srtPath, buildSrtFromSegments(segments), "utf-8");
-    }
-
-    return {
-      txtFile: txtPath,
-      srtFile: srtPath,
-      partNumber: 0,
-    };
+    return writeTranscriptOutputs(payload, { outputDir, stem, outputFormats });
   }
 
   capabilities() {

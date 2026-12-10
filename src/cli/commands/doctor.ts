@@ -17,12 +17,15 @@ import {
   registerBuiltinEnhancers,
 } from "../../enhancers/registry.js";
 import { setProbeCacheDisabled } from "../../deps/cache.js";
+import { MODEL_PATH_ENV, type ModelResolution } from "../../models/resolve.js";
+import { describeModelResolution } from "../model-status.js";
 
 interface DoctorOptions {
   backend?: string;
   enhancer?: string;
   apiKey?: string;
   whisperCommand?: string;
+  modelPath?: string;
   all?: boolean;
   json?: boolean;
   /** commander maps --no-cache to cache === false */
@@ -75,14 +78,17 @@ interface BackendReadiness {
   command?: string;
   defaultModel: string;
   supportedModels: string[];
+  /** For backends that load a model file: how each model resolves here */
+  models?: ModelResolution[];
 }
 
 export const doctorCommand = new Command("doctor")
   .description("Check readiness for transcription backends and audio enhancers")
-  .option("-b, --backend <name>", "Backend readiness path to check: whisper-local, faster-whisper, whisper-cpp, parakeet, granite, voxtral, whisper-api")
+  .option("-b, --backend <name>", "Backend readiness path to check: whisper-local, faster-whisper, whisper-cpp, parakeet, granite, voxtral, transcribe-cpp, whisper-api")
   .option("--enhancer <name>", "Enhancer readiness path to check (basic, deepfilternet, unise)")
   .option("--api-key <key>", "API key for API backend readiness (env: OPENAI_API_KEY)")
   .option("--whisper-command <command>", `Local Whisper command override (env: ${WHISPER_COMMAND_ENV})`)
+  .option("--model-path <file>", `Model file for backends that load one (env: ${MODEL_PATH_ENV})`)
   .option("--all", "Show all backend availability without making optional backends fatal")
   .option("--json", "Machine-readable JSON output for scripts and AI agents")
   .option("--no-cache", "Bypass the probe cache and re-run all dependency discovery")
@@ -134,9 +140,11 @@ export const doctorCommand = new Command("doctor")
           whisperModel: backend.defaultModel,
           openaiApiKey: opts.apiKey,
           localWhisperCommand: opts.whisperCommand ?? process.env[WHISPER_COMMAND_ENV],
+          modelPath: opts.modelPath ?? process.env[MODEL_PATH_ENV],
         });
         backend.init(config);
         const status = await backend.checkAvailability();
+        const models = backend.checkModels ? await backend.checkModels() : undefined;
         return {
           name: backend.name,
           displayName: backend.displayName,
@@ -149,6 +157,7 @@ export const doctorCommand = new Command("doctor")
           command: status.command,
           defaultModel: backend.defaultModel,
           supportedModels: backend.supportedModels(),
+          models,
         } satisfies BackendReadiness;
       }),
     );
@@ -262,6 +271,10 @@ export const doctorCommand = new Command("doctor")
         }
       }
       console.log(pc.gray(`      default model: ${backend.defaultModel}`));
+      for (const model of backend.models ?? []) {
+        const text = describeModelResolution(model);
+        console.log(pc.gray(`      ${model.model.id}: `) + (model.status === "error" ? pc.red(text) : pc.gray(text)));
+      }
     }
     console.log("");
 

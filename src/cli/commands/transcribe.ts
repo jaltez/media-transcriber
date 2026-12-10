@@ -11,7 +11,7 @@ import {
   listEnhancers,
   registerBuiltinEnhancers,
 } from "../../enhancers/registry.js";
-import { ENHANCER_IDS, ExitCode, isEnhancerId, SUPPORTED_EXTENSIONS, type DependencyStatus, type EnhancerId } from "../../types/index.js";
+import { ENHANCER_IDS, ExitCode, isEnhancerId, SUPPORTED_EXTENSIONS, type DependencyStatus, type EnhancerId, type ModelFileReport } from "../../types/index.js";
 import {
   isQualityPreset,
   modelForPreset,
@@ -20,7 +20,9 @@ import {
 import { WHISPER_COMMAND_ENV } from "../../deps/whisper.js";
 import { WHISPERCPP_COMMAND_ENV } from "../../deps/whisper-cpp.js";
 import { validateBackendModel } from "../../backends/types.js";
-import { findInputFiles, runPipeline, runSingleFile } from "../../pipeline/orchestrator.js";
+import { identifyModelFile } from "../../models/scan.js";
+import { MODEL_PATH_ENV } from "../../models/resolve.js";
+import { effectiveSplitThreshold, findInputFiles, runPipeline, runSingleFile } from "../../pipeline/orchestrator.js";
 import { formatJson, formatHuman } from "../../output/formatter.js";
 import { createHumanProgress, createJsonProgress, createSingleFileProgress } from "../../output/progress.js";
 import pc from "picocolors";
@@ -47,6 +49,10 @@ interface TranscribeOptions {
   apiKey?: string;
   format?: string[];
   whisperCommand?: string;
+  modelPath?: string;
+  noModelScan?: boolean;
+  style?: "verbatim" | "clean";
+  language?: string;
   json?: boolean;
 }
 
@@ -58,6 +64,14 @@ function parseEnhanceProfile(value: string): "asr" | "master" {
     throw new InvalidArgumentError("Unknown enhancement profile. Valid profiles: asr, master");
   }
   return profile;
+}
+
+function parseStyle(value: string): "verbatim" | "clean" {
+  const style = value.trim().toLowerCase();
+  if (style !== "verbatim" && style !== "clean") {
+    throw new InvalidArgumentError("Unknown transcript style. Valid styles: verbatim, clean");
+  }
+  return style;
 }
 
 function parseAttenDb(value: string): number {
@@ -105,8 +119,8 @@ export const transcribeCommand = new Command("transcribe")
   .option("-m, --model <name>", "Backend model name (depends on --backend; see Backends below)")
   .option("--preset <name>", "Quality preset: fast, balanced, accurate (maps to base, small, large-v3 on whisper-local, faster-whisper, whisper-cpp)", parsePreset)
   .option("-d, --device <type>", "Processing device: auto, cuda, or cpu (default: auto)")
-  .option("-b, --backend <name>", "Transcription backend: whisper-local, faster-whisper, whisper-cpp, parakeet, granite, voxtral, whisper-api", "whisper-local")
-  .option("--split-threshold <seconds>", "Split files longer than this many seconds (default: 1200)", parseSeconds)
+  .option("-b, --backend <name>", "Transcription backend: whisper-local, faster-whisper, whisper-cpp, parakeet, granite, voxtral, transcribe-cpp, whisper-api", "whisper-local")
+  .option("--split-threshold <seconds>", "Split files longer than this many seconds (default: 1200, or the backend's own limit)", parseSeconds)
   .option("--enhance [engine]", "Enhance audio before transcription: basic, deepfilternet, unise (default engine: basic)")
   .addOption(new Option("--enhance-audio", "Deprecated alias for --enhance basic").hideHelp())
   .option("--enhance-profile <profile>", "Enhancement post-processing: asr (transcription) or master (listening)", parseEnhanceProfile)
@@ -118,6 +132,10 @@ export const transcribeCommand = new Command("transcribe")
   .option("--keep-temp", "Keep intermediate files in output/temp folder")
   .option("--api-key <key>", "API key for the backend (env: OPENAI_API_KEY)", process.env["OPENAI_API_KEY"])
   .option("--whisper-command <command>", `Local Whisper command override (env: ${WHISPER_COMMAND_ENV})`)
+  .option("--model-path <file>", `Model file to use instead of searching or downloading (env: ${MODEL_PATH_ENV})`)
+  .option("--no-model-scan", "Do not reuse model files other applications downloaded: use the saved path, the own cache, or download")
+  .option("--style <style>", "Cohere Transcribe output: clean drops fillers and repetitions, verbatim keeps them (default: clean)", parseStyle)
+  .option("--language <code>", "Spoken language for models that take a hint, as an ISO 639-1 code such as en or es (default: detected)")
   .option("-f, --format <formats>", "Output formats, comma-separated: txt, srt", parseFormats)
   .option("--json", "Machine-readable JSON output for scripts and AI agents")
   .addHelpText("after", `
@@ -138,6 +156,10 @@ Backends (-b, --backend):
                  (default: mistralai/Voxtral-Mini-3B-2507)
   whisper-api    OpenAI API, needs OPENAI_API_KEY (model: gpt-transcribe;
                  whisper-1 deprecated, shuts down Feb 26 2027; 25 MB limit)
+  transcribe-cpp GGUF models on transcribe.cpp, CPU or NVIDIA GPU: Cohere Transcribe 2
+                 and Parakeet Ultra (default model: cohere-transcribe-2.0; also
+                 cohere-transcribe-2.0-nano, parakeet-ultra). Reuses model files that
+                 other apps already downloaded; see 'media-transcriber models scan'
 
 Audio enhancement engines (--enhance):
   basic          FFmpeg denoise + analysis-driven hum notches (no extra dependencies)
@@ -150,6 +172,7 @@ Environment variables:
   ${WHISPERCPP_COMMAND_ENV}  Override the whisper.cpp CLI command
   MEDIA_TRANSCRIBER_DFN_COMMAND         Override the DeepFilterNet command
   MEDIA_TRANSCRIBER_ALLOW_UPLOAD=1      Consent to remote enhancement uploads
+  ${MODEL_PATH_ENV}          Model file for backends that load one
 
 Examples:
   $ media-transcriber transcribe recording.mp4              Transcribe a single file
@@ -262,8 +285,13 @@ Examples:
       process.exit(ExitCode.CONFIG_ERROR);
     }
 
-    const selectedModel = opts.model
+    const explicitModelPath = opts.modelPath ?? process.env[MODEL_PATH_ENV];
+    let selectedModel = opts.model
       ?? (opts.preset ? modelForPreset(opts.preset, backend.name, backend.defaultModel) : backend.defaultModel);
+    // A model file named without -m also names the model it holds.
+    if (!opts.model && explicitModelPath) {
+      selectedModel = (await identifyModelFile(explicitModelPath).catch(() => null))?.model.id ?? selectedModel;
+    }
 
     let config: Config;
     try {
@@ -274,7 +302,7 @@ Examples:
         backend: backend.name,
         whisperModel: selectedModel,
         device: opts.device,
-        maxDurationSeconds: opts.splitThreshold,
+        maxDurationSeconds: effectiveSplitThreshold(opts.splitThreshold, backend.capabilities().maxDurationSeconds),
         enhancer: enhancerName,
         enhanceProfile: opts.enhanceProfile,
         enhanceOptions: {
@@ -288,6 +316,9 @@ Examples:
         openaiApiKey: opts.apiKey,
         outputFormats,
         localWhisperCommand: opts.whisperCommand ?? process.env[WHISPER_COMMAND_ENV],
+        modelPath: explicitModelPath,
+        transcriptStyle: opts.style,
+        language: opts.language,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -416,6 +447,31 @@ Examples:
       ? `${enhancerDisplay.displayName} (${config.enhanceProfile})`
       : undefined;
 
+    // Backends that load a model file settle on one here: a download happens
+    // once, up front, and the choice is reported before any transcription.
+    let modelFile: ModelFileReport | undefined;
+    if (backend.prepareModel) {
+      try {
+        const resolved = await backend.prepareModel(config.whisperModel, { scan: opts.noModelScan !== true });
+        modelFile = {
+          model: resolved.model.id,
+          quant: resolved.quant,
+          path: resolved.path,
+          source: resolved.source,
+          bytes: resolved.bytes,
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (jsonMode) {
+          console.log(JSON.stringify({ error: "missing_dependency", message, warnings }));
+        } else {
+          console.error(pc.red(`\nNo usable model file for '${config.whisperModel}': ${message}`));
+          console.error(pc.gray("\nRun 'media-transcriber models scan' to see the model files on this machine.\n"));
+        }
+        process.exit(ExitCode.MISSING_DEPENDENCY);
+      }
+    }
+
 
     // --- Single file mode ---
     if (isSingleFile) {
@@ -423,6 +479,9 @@ Examples:
         console.error(pc.green(`\n=== Configuration ===`));
         console.error(pc.gray(`  Backend:   ${backend.displayName}`));
         console.error(pc.gray(`  Model:     ${config.whisperModel}`));
+        if (modelFile) {
+          console.error(pc.gray(`  Model file: ${modelFile.path} (${modelFile.quant}, ${modelFile.source})`));
+        }
         console.error(pc.gray(`  Device:    ${config.device}`));
         console.error(pc.gray(`  Input:     ${input}`));
         console.error(pc.gray(`  Output:    ${outputFolder}`));
@@ -438,7 +497,7 @@ Examples:
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
 
       if (jsonMode) {
-        console.log(formatJson({ files: [result], summary: { totalFiles: 1, successful: result.success ? 1 : 0, failed: result.success ? 0 : 1, elapsed: Date.now() - startTime }, warnings }));
+        console.log(formatJson({ files: [result], summary: { totalFiles: 1, successful: result.success ? 1 : 0, failed: result.success ? 0 : 1, elapsed: Date.now() - startTime }, ...(modelFile ? { modelFile } : {}), warnings }));
       } else if (result.success) {
         const outputs = [result.output.txt, result.output.srt].filter(Boolean).join(", ");
         console.error(pc.green(`\n✓ Transcription complete → ${outputs} (${elapsed}s)\n`));
@@ -474,6 +533,9 @@ Examples:
       console.error(pc.green("\n=== Configuration ==="));
       console.error(pc.gray(`  Backend:   ${backend.displayName}`));
       console.error(pc.gray(`  Model:     ${config.whisperModel}`));
+      if (modelFile) {
+        console.error(pc.gray(`  Model file: ${modelFile.path} (${modelFile.quant}, ${modelFile.source})`));
+      }
       console.error(pc.gray(`  Device:    ${config.device}`));
       console.error(pc.gray(`  Input:     ${config.inputFolder}`));
       console.error(pc.gray(`  Output:    ${config.outputFolder}`));
@@ -491,7 +553,7 @@ Examples:
 
     // Output results
     if (jsonMode) {
-      console.log(formatJson({ ...result, warnings }));
+      console.log(formatJson({ ...result, ...(modelFile ? { modelFile } : {}), warnings }));
     } else {
       console.error(formatHuman(result));
     }

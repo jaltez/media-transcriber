@@ -1,9 +1,15 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect } from "vitest";
 import {
   parseSrtTimestamp,
   formatSrtTimestamp,
   parseSrt,
   buildSrtFromSegments,
+  mergeTranscripts,
+  type SrtEntry,
+  type TranscriptPart,
 } from "./transcript-merger.js";
 
 describe("parseSrtTimestamp", () => {
@@ -144,5 +150,69 @@ describe("parseSrt", () => {
     const entries = parseSrt(content);
     expect(entries).toHaveLength(1);
     expect(entries[0]!.text).toBe("Test");
+  });
+});
+
+describe("mergeTranscripts", () => {
+  /** Write one SRT per part (cues in milliseconds), merge, and return the merged entries. */
+  async function mergeParts(
+    parts: Array<{ offsetSeconds: number; cues: Array<[number, number, string]> }>,
+  ): Promise<SrtEntry[]> {
+    const dir = await mkdtemp(join(tmpdir(), "media-transcriber-merge-"));
+    const written: TranscriptPart[] = [];
+    for (const [index, part] of parts.entries()) {
+      const srtFile = join(dir, `part${index + 1}.srt`);
+      await writeFile(
+        srtFile,
+        buildSrtFromSegments(
+          part.cues.map(([start, end, text]) => ({ start: start / 1000, end: end / 1000, text })),
+        ),
+      );
+      written.push({ txtFile: null, srtFile, partNumber: index + 1, offsetSeconds: part.offsetSeconds });
+    }
+    const output = join(dir, "merged.srt");
+
+    try {
+      await mergeTranscripts(written, null, output);
+      return parseSrt(await readFile(output, "utf-8"));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  const timed = (entries: SrtEntry[]) =>
+    entries.map((entry) => [entry.startTime, entry.endTime, entry.text]);
+
+  it("places each part's cues at its start in the recording", async () => {
+    // Part one ends in silence after its last cue; that gap must not pull part two earlier.
+    const entries = await mergeParts([
+      { offsetSeconds: 0, cues: [[1000, 2000, "early"], [10000, 11000, "last of part one"]] },
+      { offsetSeconds: 1200, cues: [[500, 2500, "part two"]] },
+    ]);
+    expect(timed(entries)).toEqual([
+      [1000, 2000, "early"],
+      [10000, 11000, "last of part one"],
+      [1200500, 1202500, "part two"],
+    ]);
+  });
+
+  it("keeps later parts in place when a part has no cues at all", async () => {
+    const entries = await mergeParts([
+      { offsetSeconds: 0, cues: [[0, 1000, "speech"]] },
+      { offsetSeconds: 600, cues: [] },
+      { offsetSeconds: 1200, cues: [[0, 1000, "after the silence"]] },
+    ]);
+    expect(timed(entries).at(-1)).toEqual([1200000, 1201000, "after the silence"]);
+  });
+
+  it("never lets a cue outlive its part", async () => {
+    const entries = await mergeParts([
+      { offsetSeconds: 0, cues: [[1180000, 3000000, "overruns"], [1250000, 1260000, "past the end"]] },
+      { offsetSeconds: 1200, cues: [[0, 500, "next"]] },
+    ]);
+    expect(timed(entries)).toEqual([
+      [1180000, 1200000, "overruns"],
+      [1200000, 1200500, "next"],
+    ]);
   });
 });

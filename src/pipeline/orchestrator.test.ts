@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   calculateSplitParts,
   calculateSplitPartsForConstraints,
+  effectiveSplitThreshold,
 } from "./orchestrator.js";
 
 describe("calculateSplitParts", () => {
@@ -29,5 +30,21 @@ describe("calculateSplitPartsForConstraints", () => {
 
   it("returns one part when no constraint is exceeded", () => {
     expect(calculateSplitPartsForConstraints(300, 600, 50, 100)).toBe(1);
+  });
+});
+
+describe("effectiveSplitThreshold", () => {
+  it("keeps the pipeline default when the backend declares no limit", () => {
+    expect(effectiveSplitThreshold(undefined, undefined)).toBe(1200);
+  });
+
+  it("lets an explicit threshold win", () => {
+    expect(effectiveSplitThreshold(900, undefined)).toBe(900);
+    expect(effectiveSplitThreshold(900, 86400)).toBe(900);
+  });
+
+  it("uses the backend's own limit by default and caps a larger request", () => {
+    expect(effectiveSplitThreshold(undefined, 86400)).toBe(86400);
+    expect(effectiveSplitThreshold(7200, 1800)).toBe(1800);
   });
 });

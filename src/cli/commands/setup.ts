@@ -29,6 +29,12 @@ import {
   VOXTRAL_UV_PACKAGES,
 } from "../../deps/speech-lm.js";
 import {
+  discoverTranscribeCpp,
+  transcribeCppPackages,
+  TRANSCRIBE_CPP_VERSION,
+} from "../../deps/transcribe-cpp.js";
+import { describeModelResolution } from "../model-status.js";
+import {
   getEnhancer,
   listEnhancers,
   registerBuiltinEnhancers,
@@ -50,7 +56,7 @@ interface InstallOption {
 
 export const setupCommand = new Command("setup")
   .description("Guided setup for dependencies and backend readiness")
-  .argument("[backend]", "Backend or enhancer to set up: whisper-local, faster-whisper, whisper-cpp, parakeet, granite, voxtral, whisper-api, deepfilternet, unise", defaultConfig.backend)
+  .argument("[backend]", "Backend or enhancer to set up: whisper-local, faster-whisper, whisper-cpp, parakeet, granite, voxtral, transcribe-cpp, whisper-api, deepfilternet, unise", defaultConfig.backend)
   .action(async (name: string) => {
     registerBuiltinBackends();
     registerBuiltinEnhancers();
@@ -85,6 +91,8 @@ export const setupCommand = new Command("setup")
       await setupSpeechLm("granite");
     } else if (backend.name === "voxtral") {
       await setupSpeechLm("voxtral");
+    } else if (backend.name === "transcribe-cpp") {
+      await setupTranscribeCpp(backend);
     } else if (backend.name === "whisper-api") {
       await setupApiBackend(backend);
     } else {
@@ -383,6 +391,72 @@ function whisperCppManualCommands(): string[] {
   ];
 }
 
+async function setupTranscribeCpp(backend: TranscriptionBackend): Promise<void> {
+  const status = await discoverTranscribeCpp("auto");
+  if (status.available) {
+    console.log(`${pc.green("✓")} transcribe.cpp runtime is available${status.version ? pc.gray(` (${status.version})`) : ""}${status.command ? pc.gray(` via ${status.command}`) : ""}`);
+  } else {
+    console.log(pc.yellow("No usable transcribe.cpp runtime was found."));
+    const options = await availableInstallOptions(await transcribeCppInstallOptions());
+    const selected = await chooseInstallOption(
+      "Choose a transcribe.cpp runtime path",
+      options,
+      transcribeCppManualCommands(),
+    );
+    if (selected) {
+      await runInstall(selected);
+      console.log(pc.gray("If your installer changed PATH, restart the terminal before retrying if discovery still fails."));
+    }
+  }
+
+  // Where each model would come from on this machine, before anything is fetched.
+  for (const model of (await backend.checkModels?.()) ?? []) {
+    const text = describeModelResolution(model);
+    console.log(`  ${model.model.id}: ${model.status === "error" ? pc.red(text) : pc.gray(text)}`);
+  }
+}
+
+async function transcribeCppInstallOptions(): Promise<InstallOption[]> {
+  const packages = transcribeCppPackages(false);
+  const uvArgs = ["run", "--no-project", ...packages.flatMap((pkg) => ["--with", pkg])];
+  const options: InstallOption[] = [
+    {
+      id: "uv-env",
+      label: "Use a uv-managed environment (recommended; no global install)",
+      command: "uv",
+      args: [...uvArgs, "python", "-c", "import transcribe_cpp"],
+      display: `uv ${uvArgs.join(" ")} python -c "import transcribe_cpp"`,
+      availabilityCommand: "uv",
+    },
+  ];
+
+  const python = await findPythonCommand();
+  if (python) {
+    options.push({
+      id: "pip",
+      label: "Install transcribe-cpp in the active Python",
+      command: python.command,
+      args: [...python.args, "-m", "pip", "install", `transcribe-cpp==${TRANSCRIBE_CPP_VERSION}`, "numpy"],
+      display: `${python.display} -m pip install "transcribe-cpp==${TRANSCRIBE_CPP_VERSION}" numpy`,
+      availabilityCommand: python.command,
+      availabilityArgs: [...python.args, "--version"],
+    });
+  }
+
+  return options;
+}
+
+function transcribeCppManualCommands(): string[] {
+  const packages = transcribeCppPackages(false);
+  return [
+    `uv ${["run", "--no-project", ...packages.flatMap((pkg) => ["--with", pkg])].join(" ")} python -c "import transcribe_cpp"`,
+    `python -m pip install "transcribe-cpp==${TRANSCRIBE_CPP_VERSION}" numpy`,
+    "# uv is recommended: on NVIDIA GPUs the uv environment also gets the CUDA build.",
+    "# Model files (GGUF) are reused from other apps when present; otherwise they",
+    "# download on first use (~2.2 GB for Cohere Transcribe 2.0 Q8_0).",
+  ];
+}
+
 interface SpeechLmSetup {
   display: string;
   probeImport: string;
@@ -526,6 +600,7 @@ async function maybeRunSmokeTest(backend: TranscriptionBackend): Promise<void> {
     "whisper-cpp": "First use downloads quantized ggml weights (~574 MB).",
     granite: "First use downloads the Granite runtime and model weights (~4 GB).",
     voxtral: "First use downloads the Voxtral runtime and model weights (~7 GB).",
+    "transcribe-cpp": "First use downloads the model (~2.2 GB for Cohere Transcribe 2.0) unless a local copy is found.",
   };
   const run = await confirm({
     message: `Run an optional smoke test? ${smokeTestNote[backend.name] ?? "This may download the selected Whisper model."}`,

@@ -40,6 +40,10 @@ function tuningArgs(tuning: EnhanceTuning, enhancer: string): string[] {
 export interface TranscribeForm extends EnhanceTuning {
   backend: string;
   model: string;
+  /** Model file for backends that load one; empty searches or downloads */
+  modelPath: string;
+  /** Cohere Transcribe output style; the CLI default is clean */
+  style: "clean" | "verbatim";
   preset: string;
   formats: string;
   outputDir: string;
@@ -54,6 +58,8 @@ export const DEFAULT_TRANSCRIBE_FORM: TranscribeForm = {
   ...DEFAULT_ENHANCE_TUNING,
   backend: "whisper-local",
   model: "",
+  modelPath: "",
+  style: "clean",
   preset: "",
   formats: "txt,srt",
   outputDir: "",
@@ -68,6 +74,8 @@ export function buildTranscribeArgs(form: TranscribeForm, inputFile: string): st
   const args = ["transcribe", inputFile, "--json"];
   if (form.backend) args.push("-b", form.backend);
   if (form.model.trim()) args.push("-m", form.model.trim());
+  if (form.modelPath.trim()) args.push("--model-path", form.modelPath.trim());
+  if (form.style !== "clean") args.push("--style", form.style);
   if (form.preset) args.push("--preset", form.preset);
   if (form.formats.trim()) args.push("-f", form.formats.trim());
   if (form.outputDir.trim()) args.push(form.outputDir.trim());
@@ -207,5 +215,51 @@ export function parseRunOutcome(stdout: string): RunOutcome {
     };
   } catch {
     return { success: false, error: "unreadable child output" };
+  }
+}
+
+/**
+ * Render the JSON report of `doctor --all --json` as the TUI's Doctor pane.
+ */
+export function renderDoctorReport(stdout: string): string {
+  interface DoctorModel {
+    model: { id: string };
+    status: string;
+    error?: string;
+  }
+
+  try {
+    const report = JSON.parse(stdout.trim()) as {
+      ready?: boolean;
+      dependencies?: { ffmpeg?: { available?: boolean }; ffprobe?: { available?: boolean } };
+      backends?: Array<{
+        displayName?: string;
+        available?: boolean;
+        error?: string;
+        models?: DoctorModel[];
+      }>;
+      enhancers?: Array<{ displayName?: string; available?: boolean; error?: string }>;
+    };
+    const mark = (ok?: boolean) => (ok ? "✓" : "✗");
+    const lines = [
+      `ffmpeg ${mark(report.dependencies?.ffmpeg?.available)}   ffprobe ${mark(report.dependencies?.ffprobe?.available)}   ready: ${report.ready ? "yes" : "no"}`,
+      "",
+      "Backends:",
+    ];
+    for (const backend of report.backends ?? []) {
+      lines.push(`  ${mark(backend.available)} ${backend.displayName}${backend.available ? "" : ` — ${backend.error ?? "unavailable"}`}`);
+      for (const model of backend.models ?? []) {
+        const note = model.status === "error" ? ` — ${model.error ?? "unresolved"}`
+          : model.status === "download" ? " — downloads on first use" : "";
+        lines.push(`      ${model.model.id}${note}`);
+      }
+    }
+    lines.push("", "Enhancers:");
+    for (const enhancer of report.enhancers ?? []) {
+      lines.push(`  ${mark(enhancer.available)} ${enhancer.displayName}${enhancer.available ? "" : ` — ${enhancer.error ?? "unavailable"}`}`);
+    }
+    return lines.join("\n");
+  } catch {
+    return "Doctor run failed or produced unreadable output.";
   }
 }

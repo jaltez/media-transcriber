@@ -1,6 +1,6 @@
 # media-transcriber
 
-Transcribe audio and video files to text and subtitles using pluggable AI backends, including local Whisper (openai-whisper, Faster-Whisper, whisper.cpp), NVIDIA Parakeet TDT, IBM Granite Speech, Mistral Voxtral, and the OpenAI API.
+Transcribe audio and video files to text and subtitles using pluggable AI backends, including local Whisper (openai-whisper, Faster-Whisper, whisper.cpp), NVIDIA Parakeet TDT, IBM Granite Speech, Mistral Voxtral, Cohere Transcribe 2 and Parakeet Ultra (GGUF on transcribe.cpp), and the OpenAI API.
 
 ## Quick Start
 
@@ -42,6 +42,7 @@ Backend requirements:
 - `parakeet`: NVIDIA NeMo with PyTorch. Found automatically when `nemo_toolkit` is installed in the active Python; otherwise a uv-managed environment is used (`uv run --with "nemo-toolkit[asr]"`, built automatically on first use). Use `media-transcriber setup parakeet` for guided setup. Model weights (~1.2 GB) download automatically on the first transcription. GPU (CUDA) recommended; falls back to CPU.
 - `granite`: IBM Granite Speech 5.0 2B through transformers (active Python or uv-managed environment). Text-only output, so subtitles get one cue per ~2-minute chunk. Default model: `ibm-granite/granite-speech-5.0-2b` (~4 GB). Use `media-transcriber setup granite`.
 - `voxtral`: Mistral Voxtral Mini 3B through transformers (active Python or uv-managed environment). Text-only output, one cue per ~2-minute chunk. Default model: `mistralai/Voxtral-Mini-3B-2507` (~7 GB). Use `media-transcriber setup voxtral`.
+- `transcribe-cpp`: [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B and Nano) and [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) as GGUF files on [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), on CPU or an NVIDIA GPU. The runtime is its Python package (`transcribe-cpp`, `numpy`; found in the active Python or a uv-managed environment built automatically on first use). Word-level timestamps; 14 languages with Cohere, 25 with Parakeet Ultra. Long audio is segmented by the runtime itself, so files are never split. Default model: `cohere-transcribe-2.0`; also `cohere-transcribe-2.0-nano` and `parakeet-ultra`. Model files already on the machine are reused before anything is downloaded, see [Models on this machine](#models-on-this-machine). Use `media-transcriber setup transcribe-cpp`.
 - `whisper-api`: OpenAI API key (`OPENAI_API_KEY` env var or `--api-key`). Default model: `gpt-transcribe`; `whisper-1` still works but is deprecated by OpenAI and shuts down on Feb 26, 2027.
 
 `uv add openai-whisper` is only appropriate inside a Python project. For general CLI setup, prefer a tool-style install such as `uv tool install openai-whisper`, `pipx install openai-whisper`, or `python -m pip install -U openai-whisper`.
@@ -67,6 +68,11 @@ media-transcriber transcribe ./data/input ./data/output -m medium -d cpu
 # NVIDIA Parakeet TDT 0.6B v3 (local, GPU recommended)
 media-transcriber transcribe ./data/input ./data/output -b parakeet
 media-transcriber transcribe ./data/input ./data/output -b parakeet -d cuda
+
+# Cohere Transcribe 2 and Parakeet Ultra on transcribe.cpp (reuses model files found on the machine)
+media-transcriber transcribe ./data/input ./data/output -b transcribe-cpp
+media-transcriber transcribe ./data/input ./data/output -b transcribe-cpp -m parakeet-ultra
+media-transcriber transcribe ./data/input ./data/output -b transcribe-cpp --style verbatim --language en
 
 # Custom local Whisper command
 media-transcriber transcribe ./meeting.mp4 --whisper-command "whisper"
@@ -110,6 +116,8 @@ media-transcriber doctor --no-cache
 
 **Probe cache.** Discovering local Whisper or DeepFilterNet spawns a Python process that imports PyTorch, which costs seconds. Dependency probe results (ffmpeg, Whisper, DeepFilterNet, NeMo, CUDA availability) are therefore cached on disk and reused across commands: positive results for 1 hour, "not found" results for 10 minutes. This makes repeated `doctor` and `transcribe` runs start in a fraction of a second instead of re-probing every time. The cache is skipped automatically when `MEDIA_TRANSCRIBER_WHISPER_COMMAND` / `MEDIA_TRANSCRIBER_DFN_COMMAND` overrides are set, invalidated after a `setup` install, and self-heals if a cached tool stops launching. Bypass it for a single run with `--no-cache` (doctor) or `MEDIA_TRANSCRIBER_NO_CACHE=1` (any command). The cache lives in the platform cache directory (`~/.cache/media-transcriber` on Linux, `~/Library/Caches/media-transcriber` on macOS, `%LOCALAPPDATA%\media-transcriber\cache` on Windows) and can be redirected with `MEDIA_TRANSCRIBER_CACHE_DIR`.
 
+**Model search.** The `transcribe-cpp` backend looks for its model files at every run. Files an earlier search found are remembered for an hour and reused while their size and modification time are unchanged, so repeated runs skip the search; `models scan` and `doctor` always search anew.
+
 ### Setup
 
 Run guided setup when readiness fails:
@@ -121,8 +129,8 @@ media-transcriber setup whisper-cpp
 media-transcriber setup parakeet
 media-transcriber setup granite
 media-transcriber setup voxtral
+media-transcriber setup transcribe-cpp
 media-transcriber setup whisper-api
-media-transcriber setup deepfilternet
 ```
 
 Setup can offer to run package managers after confirmation, validates the result, and can run an optional smoke test. It does not write Media Transcriber config files or store API keys.
@@ -130,6 +138,35 @@ Setup can offer to run package managers after confirmation, validates the result
 For `deepfilternet`, setup installs the `deepfilternet` Python tool (uv/pipx/pip) with `torchaudio` pinned below 2.9 — deepfilternet 0.5.6 is incompatible with newer torchaudio releases. The DeepFilterNet 3 model weights download automatically on first use.
 
 For `parakeet`, setup verifies a usable NVIDIA NeMo runtime (active Python or a uv-managed environment) and offers install paths: a uv-managed environment (nothing installed globally; the environment with NeMo + PyTorch is built automatically on first use) or `pip install "nemo-toolkit[asr]"` into the active Python.
+
+### Models on this machine
+
+The `transcribe-cpp` backend reads GGUF model files that other applications use too (Handy, for one). Instead of downloading another copy, a run takes its model from the first place that has it:
+
+1. `--model-path <file>` (or `MEDIA_TRANSCRIBER_MODEL_PATH`)
+2. the path saved for that model with `models use`
+3. a file found where applications keep models: this app's cache, Hugging Face caches (`HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, `HF_HOME/hub`, `~/.cache/huggingface/hub`, and every Windows profile's when running under WSL), Handy's models folder, and the `models` folder of each desktop app (`AppData\Local\<app>\models` on Windows, `~/.local/share/<app>/models`, `~/Library/Application Support/<app>/models`)
+4. otherwise a download of the Q8_0 build into this app's cache, checked against the published SHA-256
+
+```bash
+# The model files media-transcriber can use, then the other speech models found on the machine
+media-transcriber models scan
+
+# Also hash each file and compare it with the official publish
+media-transcriber models scan --verify
+
+# Crawl further: the home folder and the Windows profiles visible from WSL, or only the folders you name
+media-transcriber models scan --deep --path /mnt/s --path "D:\Models"
+
+# Always take a model from a file that already exists
+media-transcriber models use parakeet-ultra "/path/to/parakeet-ultra-Q8_0.gguf"
+
+# Point one run at a file, or skip the search and rely on the saved path, this app's cache, or a download
+media-transcriber transcribe in.mp4 -b transcribe-cpp --model-path "/path/to/cohere-transcribe-2.0-Q8_0.gguf"
+media-transcriber transcribe in.mp4 -b transcribe-cpp -m cohere-transcribe-2.0-nano --no-model-scan
+```
+
+Files are identified by their GGUF header rather than by name, so a renamed file or a hash-named cache blob still counts, while a GGUF the runtime cannot load is listed but never used. Interrupted downloads (`.part`, `.incomplete`) are ignored. Files are used where they lie; nothing is copied. `doctor` shows how each model resolves, and saved paths live in `models/pointers.json` inside the cache directory.
 
 ## Update
 
@@ -151,8 +188,8 @@ All parameters are passed at execution time (stateless CLI).
 | ---- | ---- | ---- | ---- |
 | `input` | string | required | Input file or folder |
 | `output` | string | optional for files, required for folders | Output folder |
-| `backend` | string | `whisper-local` | Transcription backend: `whisper-local`, `faster-whisper`, `whisper-cpp`, `parakeet`, `granite`, `voxtral`, `whisper-api` |
-| `whisperModel` | string | backend default | Model name (e.g. `turbo` for whisper-local, `parakeet-tdt-0.6b-v3` for parakeet, `gpt-transcribe` for whisper-api) |
+| `backend` | string | `whisper-local` | Transcription backend: `whisper-local`, `faster-whisper`, `whisper-cpp`, `parakeet`, `granite`, `voxtral`, `transcribe-cpp`, `whisper-api` |
+| `whisperModel` | string | backend default | Model name (e.g. `turbo` for whisper-local, `parakeet-tdt-0.6b-v3` for parakeet, `cohere-transcribe-2.0` or `parakeet-ultra` for transcribe-cpp, `gpt-transcribe` for whisper-api) |
 | `preset` | `fast`, `balanced`, or `accurate` | unset | Friendly quality preset (`whisper-local`, `faster-whisper`, and `whisper-cpp` map to `base`, `small`, `large-v3`) |
 | `device` | `auto`, `cuda`, or `cpu` | `auto` | Processing device policy |
 | `enhancer` | `none`, `basic`, `deepfilternet`, or `unise` | `none` | Audio enhancement engine |
@@ -163,12 +200,15 @@ All parameters are passed at execution time (stateless CLI).
 | `enhanceOptions.dfnAttenLimDb` | number | unset | DeepFilterNet attenuation limit (0-40) |
 | `enhanceOptions.loudnessTargetLufs` | number | `-16` | loudnorm target (master profile) |
 | `allowUpload` | boolean | `false` | Consent for remote enhancers |
-| `maxDurationSeconds` | number | `1200` | Split files longer than this threshold |
+| `maxDurationSeconds` | number | `1200` (`86400` for `transcribe-cpp`) | Split files longer than this threshold; backends that segment long audio themselves declare a higher limit |
 | `keepIntermediateFiles` | boolean | `false` | Keep temp files with `--keep-temp` |
 | `tempFolder` | string | `<outputFolder>/temp` | Temp working folder |
 | `outputFormats` | `txt`, `srt`, or both | `txt,srt` | Output transcript formats |
 | `openaiApiKey` | string | env/flag | API key for OpenAI backend |
 | `localWhisperCommand` | string | env/flag | Override command for local Whisper |
+| `modelPath` | string | env/flag | Model file for backends that load one |
+| `transcriptStyle` | `clean` or `verbatim` | `clean` | Cohere Transcribe output style |
+| `language` | string | unset | Spoken language hint (ISO 639-1) |
 
 ## Commands
 
@@ -183,7 +223,7 @@ Options:
 - `-m, --model <name>`: Backend model name (depends on `--backend`; run `doctor` to list them)
 - `--preset <name>`: Quality preset: `fast`, `balanced`, or `accurate`
 - `-d, --device <type>`: Processing device: `auto`, `cuda`, or `cpu`
-- `-b, --backend <name>`: Transcription backend: `whisper-local`, `faster-whisper`, `whisper-cpp`, `parakeet`, `granite`, `voxtral`, or `whisper-api`
+- `-b, --backend <name>`: Transcription backend: `whisper-local`, `faster-whisper`, `whisper-cpp`, `parakeet`, `granite`, `voxtral`, `transcribe-cpp`, or `whisper-api`
 - `--enhance [engine]`: Enhance audio before transcription; engine: `basic` (default), `deepfilternet`, `unise`
 - `--enhance-profile <profile>`: Enhancement post-processing: `asr` (default) or `master`
 - `--declick`: Add declicking to the enhancement chain
@@ -191,10 +231,14 @@ Options:
 - `--howl-notch`: Also notch sustained feedback howls
 - `--dfn-atten <dB>`: DeepFilterNet attenuation limit (0-40)
 - `--enhance-audio`: deprecated alias for `--enhance basic` (hidden from help)
-- `--split-threshold <seconds>`: Split files longer than this duration before transcription
+- `--split-threshold <seconds>`: Split files longer than this duration before transcription (default: 1200 s; `transcribe-cpp`, which segments long audio itself, uses its own 24-hour limit)
 - `--keep-temp`: Keep intermediate files in the temp folder
 - `-f, --format <formats>`: Comma-separated output formats, such as `txt`, `srt`, or `txt,srt`
 - `--json`: Emit machine-readable output to stdout and NDJSON progress events to stderr
+- `--model-path <file>`: Model file for backends that load one (`transcribe-cpp`); replaces the search and the download (env: `MEDIA_TRANSCRIBER_MODEL_PATH`). Without `-m`, the model is read from the file
+- `--no-model-scan`: Do not reuse model files other applications downloaded; take the saved path, this app's cache, or download
+- `--style <style>`: Cohere Transcribe output: `clean` (default) drops fillers and repetitions, `verbatim` keeps them
+- `--language <code>`: Spoken language for models that take a hint, as an ISO 639-1 code such as `en`; by default the model detects it
 
 ### `enhance <input> [output]`
 
@@ -212,7 +256,7 @@ Interactive terminal UI (OpenTUI). Runs everything the CLI runs by executing the
 
 - `s` opens the **staged-queue view**: every staged file across all folders with its status, `space` unstages, `a` clears the queue (running items are kept), `s`/`esc` returns to the browser — staged rows and search results keep their directory context in the name
 - Lists move with `↑↓`/`j k` and jump with `PgUp`/`PgDn`/`Home`/`End`; the footer always shows the cursor position as `x/N` next to the staged count
-- Main pane: Transcribe (backend, model, preset, formats, output dir, device, enhancement engine + profile, split), Enhance (engine, profile, report), Doctor (live readiness panel). Remote engines (`unise`) add an **Allow upload** consent toggle (`--allow-upload`); running `unise` without consent fails with the CLI's own message shown next to the run hint
+- Main pane: Transcribe (backend, model, model file path, Cohere output style, preset, formats, output dir, device, enhancement engine + profile, split), Enhance (engine, profile, report), Doctor (live readiness panel, including where each model file comes from). Remote engines (`unise`) add an **Allow upload** consent toggle (`--allow-upload`); running `unise` without consent fails with the CLI's own message shown next to the run hint
 - Enhancement tuning is reachable from both forms: **Declick**, **Hum notch**, **Howl notch** appear once an engine runs, and **DFN atten** only for `deepfilternet` (matching the CLI flags `--declick`, `--no-hum-notch`, `--howl-notch`, `--dfn-atten`)
 - `r` runs pending and failed files only; `R` re-arms the whole queue first so finished files run again. The run hint counts `▶ done/total · elapsed` with the child's current step underneath, and ends with an `ok / failed / cancelled` summary toast
 - `c` cancels an active run without leaving the TUI: the child is killed, the current row is marked `✗ cancelled`, and the rest of the queue stays pending. `ctrl+c` behaves like `q` (it asks before quitting mid-run)
@@ -236,6 +280,7 @@ The TUI needs OpenTUI's native core: it re-execs under Bun >= 1.3.14 when availa
 - Use `--all` to show backend inventory without making optional missing backends fatal
 - Use `--json` for machine-readable readiness output
 - Exits with a non-zero code when the selected/default transcription path is not ready
+- For backends that load model files, reports where each model resolves (found, downloads on first use, or why it cannot); `--model-path` is honored
 
 ### `setup [backend|enhancer]`
 
@@ -244,9 +289,18 @@ The TUI needs OpenTUI's native core: it re-execs under Bun >= 1.3.14 when availa
 - `setup parakeet` verifies or installs the NVIDIA NeMo runtime (active Python or uv-managed environment)
 - `setup faster-whisper`, `setup granite`, and `setup voxtral` verify or install their runtimes (active Python or uv-managed environment)
 - `setup whisper-cpp` reports whether `whisper-cli` is reachable and prints install paths (Homebrew, conda-forge, build from source) plus the `MEDIA_TRANSCRIBER_WHISPERCPP_COMMAND` override
+- `setup transcribe-cpp` verifies the transcribe.cpp runtime (active Python or uv-managed environment) and shows where each model file would come from
 - `setup deepfilternet` guides the optional enhancer install (with the torchaudio<2.9 pin) and offers a smoke test
 - Validates API credentials without storing secrets
 - Offers an optional smoke test after readiness succeeds
+
+### `models`
+
+- `models scan`: lists the model files media-transcriber can use (quantization, size, location, path), then the other speech-model files found on the machine, interrupted downloads included, so duplicates are visible
+- `--deep`: also crawl the home folder and the Windows profiles visible from WSL, or only the folders given with `--path <dir>` (repeatable); slower
+- `--verify`: hash each candidate and compare it with the official file
+- `--json`: machine-readable output
+- `models use <model> <file>`: always take that model from the given GGUF file; models are `cohere-transcribe-2.0`, `cohere-transcribe-2.0-nano`, and `parakeet-ultra`
 
 ### `update`
 

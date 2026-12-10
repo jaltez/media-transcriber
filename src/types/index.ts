@@ -100,6 +100,16 @@ export interface FileResult {
   enhancement?: EnhancementReport;
 }
 
+/** The local model file a run used, for backends that load one */
+export interface ModelFileReport {
+  model: string;
+  quant: string;
+  path: string;
+  /** Label of the place the file came from */
+  source: string;
+  bytes: number;
+}
+
 /** Summary of the entire batch run */
 export interface BatchResult {
   files: FileResult[];
@@ -111,6 +121,8 @@ export interface BatchResult {
   };
   /** Non-fatal advisories (e.g. deprecated models); always present in --json */
   warnings?: string[];
+  /** The local model file the run used; present for backends that load one */
+  modelFile?: ModelFileReport;
 }
 
 /** Dependency availability status */

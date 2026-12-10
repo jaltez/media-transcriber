@@ -3,6 +3,7 @@ import type { DependencyStatus } from "../types/index.js";
 import { checkCommand } from "./checker.js";
 import { PROBE_CACHE_KEYS, withProbeCache } from "./cache.js";
 import { findPythonCommand } from "./whisper.js";
+import { CUE_HELPERS_PY } from "./cues.js";
 
 export type ParakeetSource = "python" | "uv";
 
@@ -91,16 +92,7 @@ def audio_duration(path):
     except Exception:
         return 0.0
 
-def as_float(value):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
-
-def item_field(item, name, default=""):
-    if isinstance(item, dict):
-        return item.get(name, default)
-    return getattr(item, name, default)
+${CUE_HELPERS_PY}
 
 def collect_segments(timestamps):
     segments = []
@@ -114,26 +106,6 @@ def collect_segments(timestamps):
             "text": text,
         })
     return segments
-
-def group_words(words, max_cue_seconds=7.0, max_gap_seconds=0.7):
-    cues = []
-    current = None
-    for item in words or []:
-        token = str(item_field(item, "word") or item_field(item, "text") or "").strip()
-        if not token:
-            continue
-        start = as_float(item_field(item, "start", 0))
-        end = as_float(item_field(item, "end", 0))
-        if current is None or (start - current["end"]) > max_gap_seconds or (end - current["start"]) > max_cue_seconds:
-            if current:
-                cues.append(current)
-            current = {"start": start, "end": end, "text": token}
-        else:
-            current["end"] = end
-            current["text"] += " " + token
-    if current:
-        cues.append(current)
-    return cues
 
 def main():
     model_name, requested_device, output_path, audio_path = parse_args(sys.argv[1:])

@@ -213,6 +213,23 @@ try {
   f = frame();
   check("Declick toggles on in the form", /Declick\s+on/.test(f));
 
+  // 13b. The transcribe-cpp backend reaches its model-file path and the Cohere
+  // transcript style through form rows.
+  await setup.mockInput.pressKey("1"); // Transcribe
+  await settle();
+  for (let i = 0; i < 12; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_UP); // Backend, the first row
+  for (let i = 0; i < 6; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // -> transcribe-cpp
+  await settle();
+  f = frame();
+  check("backend cycles onto transcribe-cpp", f.includes("transcribe-cpp") && f.includes("Model path") && f.includes("(search or download)"));
+  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Model
+  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Model path
+  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Style
+  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // clean -> verbatim
+  await settle();
+  f = frame();
+  check("Style cycles to verbatim", /Style\s+verbatim/.test(f));
+
   // Cursor parked on the last Transcribe row; switching to the shorter Enhance
   // form must clamp it instead of indexing past the rows.
   await setup.mockInput.pressKey("1"); // Transcribe

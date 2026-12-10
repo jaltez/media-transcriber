@@ -25,6 +25,7 @@ import {
   describeProgressEvent,
   parseProgressLine,
   parseRunOutcome,
+  renderDoctorReport,
   type EnhanceForm,
   type EnhanceTuning,
   type TranscribeForm,
@@ -74,7 +75,7 @@ function col(hex: string): RGBA {
 const MODES = ["Transcribe", "Enhance", "Doctor"] as const;
 type Mode = (typeof MODES)[number];
 
-const BACKENDS = ["whisper-local", "faster-whisper", "whisper-cpp", "parakeet", "granite", "voxtral", "whisper-api"] as const;
+const BACKENDS = ["whisper-local", "faster-whisper", "whisper-cpp", "parakeet", "granite", "voxtral", "transcribe-cpp", "whisper-api"] as const;
 const PRESETS = ["(off)", "fast", "balanced", "accurate"] as const;
 const FORMATS = ["txt,srt", "txt", "srt"] as const;
 const ENHANCERS = ["none", "basic", "deepfilternet", "unise"] as const;
@@ -83,6 +84,8 @@ const ENHANCE_ENGINES = ["basic", "deepfilternet", "unise"] as const;
 const DEVICES = ["auto", "cuda", "cpu"] as const;
 /** DeepFilterNet attenuation limit choices; "off" keeps the engine default. */
 const DFN_ATTEN = ["off", "6", "12", "20"] as const;
+/** Cohere Transcribe output styles (the transcribe-cpp backend); clean is the CLI default. */
+const TRANSCRIPT_STYLES = ["clean", "verbatim"] as const;
 
 const STATUS_GLYPH: Record<QueueItem["status"], { glyph: string; color: string }> = {
   pending: { glyph: "·", color: THEME.dim },
@@ -539,6 +542,8 @@ export function createTuiApp(renderer: CliRenderer, startDir: string): TuiApp {
       return [
         { label: "Backend", value: f.backend, kind: "cycle" },
         { label: "Model", value: f.model.trim() || "(default)", kind: "text" },
+        { label: "Model path", value: f.modelPath.trim() || "(search or download)", kind: "text" },
+        { label: "Style", value: f.style, kind: "cycle" },
         { label: "Preset", value: f.preset || "(off)", kind: "cycle" },
         { label: "Formats", value: f.formats, kind: "cycle" },
         { label: "Output dir", value: f.outputDir.trim() || "(next to file)", kind: "text" },
@@ -547,7 +552,7 @@ export function createTuiApp(renderer: CliRenderer, startDir: string): TuiApp {
         ...(f.enhancer === "unise"
           ? [{ label: "Allow upload", value: f.allowUpload ? "consented" : "off", kind: "cycle" as const }]
           : []),
-        { label: "Split at (s)", value: f.splitThreshold.trim() || "(1200)", kind: "text" },
+        { label: "Split at (s)", value: f.splitThreshold.trim() || "(auto)", kind: "text" },
         { label: "Device", value: f.device, kind: "cycle" },
         // Enhancement tuning only matters once an engine runs.
         ...(f.enhancer === "none" ? [] : tuningRows(f)),
@@ -595,6 +600,7 @@ export function createTuiApp(renderer: CliRenderer, startDir: string): TuiApp {
       const f = state.transcribeForm;
       switch (row.label) {
         case "Backend": f.backend = cycleValue(BACKENDS, f.backend, direction); break;
+        case "Style": f.style = cycleValue(TRANSCRIPT_STYLES, f.style, direction); break;
         case "Preset": f.preset = cycleValue(PRESETS, f.preset, direction); break;
         case "Formats": f.formats = cycleValue(FORMATS, f.formats, direction); break;
         case "Enhance":
@@ -638,6 +644,7 @@ export function createTuiApp(renderer: CliRenderer, startDir: string): TuiApp {
     if (row.kind !== "text") return;
     const initial = state.mode === "Transcribe"
       ? row.label === "Model" ? state.transcribeForm.model
+        : row.label === "Model path" ? state.transcribeForm.modelPath
         : row.label === "Output dir" ? state.transcribeForm.outputDir
         : state.transcribeForm.splitThreshold
       : state.enhanceForm.outputDir;
@@ -645,6 +652,7 @@ export function createTuiApp(renderer: CliRenderer, startDir: string): TuiApp {
       if (state.mode === "Transcribe") {
         const f = state.transcribeForm;
         if (row.label === "Model") f.model = value;
+        else if (row.label === "Model path") f.modelPath = value;
         else if (row.label === "Output dir") f.outputDir = value;
         else f.splitThreshold = value;
       } else {
@@ -983,7 +991,7 @@ export function createTuiApp(renderer: CliRenderer, startDir: string): TuiApp {
       render();
       const result = await spawnCli(buildDoctorArgs());
       // A cancelled doctor keeps whatever it had already shown.
-      if (!cancelRequested) state.doctorText = renderDoctor(result.stdout);
+      if (!cancelRequested) state.doctorText = renderDoctorReport(result.stdout);
       state.running = false;
       render();
       return;
@@ -1069,34 +1077,6 @@ export function createTuiApp(renderer: CliRenderer, startDir: string): TuiApp {
       if (cancelled > 0) summary.push(`${cancelled} cancelled`);
       toast(`Run done: ${summary.join(" · ")}`);
       render();
-    }
-  }
-
-  function renderDoctor(stdout: string): string {
-    try {
-      const report = JSON.parse(stdout.trim()) as {
-        ready?: boolean;
-        dependencies?: { ffmpeg?: { available?: boolean }; ffprobe?: { available?: boolean } };
-        backends?: Array<{ displayName?: string; available?: boolean; error?: string }>;
-        enhancers?: Array<{ displayName?: string; available?: boolean; error?: string }>;
-      };
-      const lines: string[] = [];
-      const mark = (ok?: boolean) => (ok ? "✓" : "✗");
-      lines.push(
-        `ffmpeg ${mark(report.dependencies?.ffmpeg?.available)}   ffprobe ${mark(report.dependencies?.ffprobe?.available)}   ready: ${report.ready ? "yes" : "no"}`,
-        "",
-        "Backends:",
-      );
-      for (const backend of report.backends ?? []) {
-        lines.push(`  ${mark(backend.available)} ${backend.displayName}${backend.available ? "" : ` — ${backend.error ?? "unavailable"}`}`);
-      }
-      lines.push("", "Enhancers:");
-      for (const enhancer of report.enhancers ?? []) {
-        lines.push(`  ${mark(enhancer.available)} ${enhancer.displayName}${enhancer.available ? "" : ` — ${enhancer.error ?? "unavailable"}`}`);
-      }
-      return lines.join("\n");
-    } catch {
-      return "Doctor run failed or produced unreadable output.";
     }
   }
 

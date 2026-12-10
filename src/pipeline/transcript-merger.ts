@@ -115,13 +115,17 @@ export function parseSrt(content: string): SrtEntry[] {
   return entries;
 }
 
+/** One transcript part and where it starts in the original recording */
+export type TranscriptPart = TranscriptSegment & { offsetSeconds: number };
+
 /**
  * Merge multiple transcript parts into single txt and srt files.
- * Re-numbers subtitles sequentially and adjusts timestamps with cumulative offset.
+ * Re-numbers subtitles sequentially and shifts each part by its start in the
+ * original recording.
  * Port of lib/transcript_merger.py merge_transcripts()
  */
 export async function mergeTranscripts(
-  parts: TranscriptSegment[],
+  parts: TranscriptPart[],
   outputTxt: string | null,
   outputSrt: string | null,
 ): Promise<void> {
@@ -141,29 +145,30 @@ export async function mergeTranscripts(
     await writeFile(outputTxt, txtParts.join("\n"), "utf-8");
   }
 
-  // Merge SRT files with timestamp adjustment
+  // Merge SRT files: every part's cues move to where the part sits in the
+  // recording, whatever the part's own last cue says about it.
   const allEntries: SrtEntry[] = [];
-  let cumulativeOffset = 0;
 
-  for (const part of sorted) {
+  for (const [index, part] of sorted.entries()) {
     if (!part.srtFile || !existsSync(part.srtFile)) continue;
 
     const content = await readFile(part.srtFile, "utf-8");
-    const entries = parseSrt(content);
+    const offsetMs = Math.round(part.offsetSeconds * 1000);
+    // The next part's audio, and its cues, start where this one ends.
+    const partEndMs = sorted[index + 1]
+      ? Math.round(sorted[index + 1]!.offsetSeconds * 1000)
+      : Number.POSITIVE_INFINITY;
 
-    let lastEndTime = 0;
-    for (const entry of entries) {
+    for (const entry of parseSrt(content)) {
+      const startTime = entry.startTime + offsetMs;
+      // A cue that starts after its part ended describes audio the part does not hold.
+      if (startTime > partEndMs) continue;
       allEntries.push({
         index: allEntries.length + 1,
-        startTime: entry.startTime + cumulativeOffset,
-        endTime: entry.endTime + cumulativeOffset,
+        startTime,
+        endTime: Math.max(startTime, Math.min(entry.endTime + offsetMs, partEndMs)),
         text: entry.text,
       });
-      lastEndTime = entry.endTime + cumulativeOffset;
-    }
-
-    if (lastEndTime > 0) {
-      cumulativeOffset = lastEndTime;
     }
   }
 
