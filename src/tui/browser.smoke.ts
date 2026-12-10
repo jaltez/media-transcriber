@@ -1,19 +1,21 @@
 /**
- * Headless integration test for the TUI file browser. Runs under Bun only
+ * Headless integration test for the new sidebar TUI. Runs under Bun only
  * (OpenTUI's native core requires it on this repo's toolchain):
  *
  *   bun src/tui/browser.smoke.ts
  *
- * Drives the real app through OpenTUI's createTestRenderer + mockInput and
- * asserts on rendered frames: directory navigation, media-only default,
- * recursive '/' search with hotkey isolation, staging files and folders,
- * and quitting from the filter.
+ * Drives the real app through OpenTUI's createTestRenderer with
+ * mockInput/mockMouse, a fake CLI starter (no child processes), and asserts
+ * on captured frames and spans: skeleton, keyboard + mouse parity, staging,
+ * search, settings persistence, the run loop against the fake CLI, viewer
+ * and help overlays, and quit confirmation.
  */
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createTestRenderer, KeyCodes } from "@opentui/core/testing";
-import { createTuiApp } from "./app.js";
+import { createTuiApp, type TuiDeps } from "./app.js";
+import type { CliProcess, CliResult } from "./child.js";
 
 let failures = 0;
 function check(name: string, condition: boolean, detail?: string) {
@@ -21,13 +23,16 @@ function check(name: string, condition: boolean, detail?: string) {
     console.log(`  ok  ${name}`);
   } else {
     failures += 1;
-    console.log(`  FAIL  ${name}${detail ? ` — ${detail}` : ""}`);
-    console.log("--- frame at failure ---");
-    console.log(frame().split("\n").map((l) => l.replace(/\s+$/, "")).filter((l) => l.trim()).join("\n"));
+    console.log(`  FAIL ${name}${detail ? ` — ${detail}` : ""}`);
+    console.log("--- frame ---");
+    console.log(lastFrame);
     console.log("--- end frame ---");
   }
 }
 
+let lastFrame = "";
+
+// --- Fixture ---------------------------------------------------------------
 const dir = await mkdtemp(join(tmpdir(), "mt-browser-smoke-"));
 const sub = join(dir, "sub");
 const deep = join(sub, "deep");
@@ -36,94 +41,336 @@ await mkdir(deep);
 await writeFile(join(dir, "clip.wav"), "x");
 await writeFile(join(dir, "notes.txt"), "not media");
 await writeFile(join(deep, "nested.mp3"), "x");
+const settingsFile = join(tmpdir(), `mt-smoke-settings-${process.pid}.json`);
+const transcriptFile = join(dir, "clip.txt");
+await writeFile(transcriptFile, "hello transcript");
+process.env["MEDIA_TRANSCRIBER_CONFIG"] = settingsFile;
 
-const setup = await createTestRenderer({ width: 100, height: 30 });
-const app = createTuiApp(setup.renderer, dir);
+// --- Fake CLI ----------------------------------------------------------------
+const DOCTOR_REPORT = {
+  system: { node: "24.0.0", platform: "linux", arch: "x64" },
+  selectedBackend: "transcribe-cpp",
+  dependencies: {
+    ffmpeg: { available: true, name: "ffmpeg", version: "6.1.1" },
+    ffprobe: { available: true, name: "ffprobe", version: "6.1.1" },
+  },
+  backends: [
+    {
+      name: "whisper-local", displayName: "Local Whisper", selected: false, available: false,
+      error: "No usable local Whisper installation was found", defaultModel: "turbo", supportedModels: [],
+    },
+    {
+      name: "transcribe-cpp", displayName: "transcribe.cpp", selected: true, available: true,
+      version: "1.2.3", source: "app cache", defaultModel: "cohere-transcribe-2.0",
+      supportedModels: ["cohere-transcribe-2.0"],
+      models: [{ model: { id: "cohere-transcribe-2.0", displayName: "Cohere Transcribe 2.0" }, status: "size-match", quant: "Q8_0", path: "/models/cohere.gguf", source: "app cache", bytes: 100 }],
+    },
+  ],
+  enhancers: [
+    { name: "basic", displayName: "Basic (ffmpeg filters)", selected: true, available: true, requiresUpload: false, experimental: false },
+  ],
+  ready: true,
+  errors: [],
+  nextSteps: [],
+};
+
+const MODEL_SCAN_REPORT = {
+  models: [
+    {
+      model: "cohere-transcribe-2.0", name: "Cohere Transcribe 2.0 (2B)", quant: "Q8_0",
+      bytes: 2352361856, path: "/models/cohere-Q8_0.gguf", source: "app cache",
+      official: true, verification: "verified", saved: false,
+    },
+    {
+      model: "parakeet-ultra", name: "Parakeet Ultra (0.6B)", quant: "F16",
+      bytes: 1256724448, path: "/models/parakeet-F16.gguf", source: "Hugging Face cache",
+      official: true, verification: "not-checked", saved: false,
+    },
+  ],
+  others: [
+    { label: "Whisper large-v3", format: "mlmodelc", bytes: 3200000000, complete: true, location: "home", path: "/home/me/whisper-large-v3.mlmodelc" },
+  ],
+  pointers: {},
+};
+
+const SETUP_PLAN = {
+  target: { kind: "backend", name: "whisper-local", displayName: "Local Whisper", experimental: false },
+  ffmpeg: { ready: true, missing: [], options: [], manualCommands: [] },
+  tool: {
+    ready: false,
+    error: "No usable local Whisper installation was found",
+    installHint: "uv tool install openai-whisper",
+    options: [
+      { id: "uv-tool", group: "tool", label: "Install openai-whisper with uv tool", display: "uv tool install openai-whisper", needsTerminal: false },
+      { id: "pipx", group: "tool", label: "Install openai-whisper with pipx", display: "pipx install openai-whisper", needsTerminal: false },
+    ],
+    manualCommands: ["uv tool install openai-whisper", "pipx install openai-whisper"],
+  },
+  ready: false,
+};
+
+interface FakeCall {
+  args: string[];
+  onStderrLine?: (line: string) => void;
+  result: Promise<CliResult>;
+  resolve(result: CliResult): void;
+  cancel(): void;
+}
+
+const callsMade: FakeCall[] = [];
+
+function fakeCli(args: string[], onStderrLine?: (line: string) => void): CliProcess {
+  const { promise, resolve } = Promise.withResolvers<CliResult>();
+  let cancelled = false;
+  const call: FakeCall = {
+    args,
+    onStderrLine,
+    result: promise,
+    resolve,
+    cancel() {
+      cancelled = true;
+      resolve({ code: null, stdout: "" });
+    },
+  };
+  void promise.then(() => {
+    void cancelled;
+  });
+  callsMade.push(call);
+  if (args[0] === "doctor") {
+    // The background readiness check answers immediately.
+    queueMicrotask(() => resolve({ code: 0, stdout: JSON.stringify(DOCTOR_REPORT) }));
+  }
+  if (args[0] === "models" && args[1] === "scan") {
+    queueMicrotask(() => resolve({ code: 0, stdout: JSON.stringify(MODEL_SCAN_REPORT) }));
+  }
+  if (args[0] === "models" && args[1] === "copy") {
+    queueMicrotask(() => resolve({
+      code: 0,
+      stdout: JSON.stringify({ model: args[2], path: "/cache/copied.gguf", quant: "Q8_0", copied: true }),
+    }));
+  }
+  if (args[0] === "models" && args[1] === "use") {
+    queueMicrotask(() => resolve({
+      code: 0,
+      stdout: JSON.stringify({ model: args[2], path: args[3], quant: "Q8_0" }),
+    }));
+  }
+  if (args[0] === "models" && args[1] === "forget") {
+    queueMicrotask(() => resolve({ code: 0, stdout: JSON.stringify({ model: args[2], forgotten: true }) }));
+  }
+  if (args[0] === "setup" && args.includes("--json") && !args.includes("--install")) {
+    queueMicrotask(() => resolve({ code: 0, stdout: JSON.stringify(SETUP_PLAN) }));
+  }
+  if (args[0] === "update") {
+    queueMicrotask(() => resolve({
+      code: 0,
+      stdout: JSON.stringify({ current: "1.7.0", latest: "1.8.0", status: "available", context: "npm-global" }),
+    }));
+  }
+  if (args[0] === "setup" && args.includes("--install")) {
+    queueMicrotask(() => {
+      onStderrLine?.(JSON.stringify({ event: "install_start", command: "uv tool install openai-whisper" }));
+      onStderrLine?.(JSON.stringify({ event: "install_output", line: "pretend installer: resolved 5 packages" }));
+      onStderrLine?.(JSON.stringify({ event: "install_done", ok: true }));
+      // keep the install in flight briefly so the smoke sees the streamed log
+      setTimeout(() => resolve({ code: 0, stdout: JSON.stringify({ install: { ok: true }, plan: SETUP_PLAN }) }), 250);
+    });
+  }
+  return call;
+}
+
+function callIndex(argsPrefix: string[]): number {
+  return callsMade.findIndex(call => call.args.slice(0, argsPrefix.length).join(" ") === argsPrefix.join(" "));
+}
+
+function lastCallIndex(argsPrefix: string[]): number {
+  let found = -1;
+  callsMade.forEach((call, index) => {
+    if (call.args.slice(0, argsPrefix.length).join(" ") === argsPrefix.join(" ")) found = index;
+  });
+  return found;
+}
+
+const transcribeSuccess = (): string =>
+  JSON.stringify({
+    backend: "transcribe-cpp",
+    files: [{ success: true, output: { txt: transcriptFile, srt: null } }],
+    summary: { totalFiles: 1, successful: 1, failed: 0, elapsed: 5 },
+  });
+
+const deps: TuiDeps = { cli: fakeCli, settingsFile };
+
+const setup = await createTestRenderer({ width: 100, height: 30, enableMouseMovement: true, exitOnCtrlC: false });
+const app = createTuiApp(setup.renderer, dir, deps);
 let exitedEarly = false;
-app.exited.then(() => {
+void app.exited.then(() => {
   exitedEarly = true;
 });
 const frame = () => setup.captureCharFrame();
-// fs-backed state changes (loadDir, scans, staging) settle asynchronously;
-// give them a beat before capturing a frame.
 const settle = async () => {
-  await new Promise((resolve) => setTimeout(resolve, 80));
+  await new Promise(resolve => setTimeout(resolve, 80));
+  await setup.renderOnce();
+};
+const settleLong = async () => {
+  await new Promise(resolve => setTimeout(resolve, 450));
   await setup.renderOnce();
 };
 
 try {
   await settle();
+  lastFrame = frame();
 
-  // 1. Browser lists folders first, media only by default.
-  let f = frame();
-  check("lists folders before files", f.indexOf("sub/") !== -1 && f.indexOf("clip.wav") !== -1 && f.indexOf("sub/") < f.indexOf("clip.wav"));
-  check("hides non-media files by default", !f.includes("notes.txt"));
-  check("footer shows list position and staged count", f.includes("1/2 · 0 staged"));
+  // --- Skeleton ---------------------------------------------------------------
+  check("title bar shows the brand", lastFrame.includes("media-transcriber"));
+  for (const label of ["Transcribe", "Enhance", "Models", "Setup", "Settings"]) {
+    check(`rail shows ${label}`, lastFrame.includes(label));
+  }
+  check("title bar shows the version", lastFrame.includes("1.7.0"));
+  check("status bar advertises the command palette", lastFrame.includes("ctrl+k") && lastFrame.includes("commands"));
+  check("doctor ran in the background", callsMade.some(call => call.args[0] === "doctor"));
+  check("readiness line reports the canned doctor report", lastFrame.includes("No usable local Whisper"));
 
-  // 2. 't' reveals all files.
+  // --- Browser: folders before files, media only -------------------------------
+  check("lists folders before files", lastFrame.indexOf("sub/") !== -1 && lastFrame.indexOf("clip.wav") !== -1 && lastFrame.indexOf("sub/") < lastFrame.indexOf("clip.wav"));
+  check("hides non-media files by default", !lastFrame.includes("notes.txt"));
+
+  // --- Hover paints the row ----------------------------------------------------------
+  // Runs before any click: the test renderer's over-event tracking stops
+  // re-firing once a renderable with a mouse handler was clicked.
+  const hoverRect = app.test.rectOf("files:1");
+  if (hoverRect) {
+    await setup.mockMouse.moveTo(hoverRect.x + 1, hoverRect.y);
+    await settle();
+    // hoverBg #23272e arrives as an RGBA buffer in the captured spans
+    const spans = JSON.stringify(setup.captureSpans());
+    check("hover paints the row under the pointer", spans.includes('"0":35,"1":39,"2":46'));
+    await setup.mockMouse.moveTo(1, 1);
+    await settle();
+  }
+
+  // --- 'r' on an empty queue ----------------------------------------------------
+  await setup.mockInput.pressKey("r");
+  await settle();
+  lastFrame = frame();
+  check("'r' on an empty queue asks for files", lastFrame.includes("No files selected"));
+
+  // --- 't' reveals all files ----------------------------------------------------
   await setup.mockInput.pressKey("t");
   await settle();
-  f = frame();
-  check("'t' shows non-media files", f.includes("notes.txt"));
+  lastFrame = frame();
+  check("'t' shows non-media files", lastFrame.includes("notes.txt"));
   await setup.mockInput.pressKey("t");
   await settle();
 
-  // 3. Navigate into a folder and back out.
-  // cursor starts on sub/ (first row)
-  await setup.mockInput.pressKey(KeyCodes.RETURN);
+  // --- Enter opens a folder, h goes back -----------------------------------------
+  await setup.mockInput.pressKey(KeyCodes.RETURN); // sub/
   await settle();
-  f = frame();
-  check("enter opens folder", f.includes("deep/"));
+  lastFrame = frame();
+  check("enter opens folder", lastFrame.includes("deep/"));
   await setup.mockInput.pressKey("h");
   await settle();
-  f = frame();
-  check("'h' returns to parent", f.includes("clip.wav") && !f.includes("nested.mp3"));
+  lastFrame = frame();
+  check("'h' returns to parent", lastFrame.includes("clip.wav") && !lastFrame.includes("nested.mp3"));
 
-  // 4. '/' opens recursive search; hotkeys do NOT leak while typing.
+  // --- Mouse: click stages a file, right-click unstages ----------------------------
+  let rect = app.test.rectOf("files:1");
+  check("file rows expose hit rects", rect !== undefined);
+  if (rect) {
+    await setup.mockMouse.click(rect.x + 1, rect.y);
+    await settle();
+    lastFrame = frame();
+    check("click on a file row stages it", lastFrame.includes("1 added") && app.test.state().items.length === 1);
+    check("queue pane lists the staged file", lastFrame.includes("clip.wav"));
+
+    await setup.mockMouse.click(rect.x + 1, rect.y, 2);
+    await settle();
+    lastFrame = frame();
+    check("right-click unstages", app.test.state().items.length === 0);
+  }
+
+  // --- Click on the Queue pane empty state does nothing ----------------------------
+  const queueRect = app.test.rectOf("queue");
+  if (queueRect) {
+    await setup.mockMouse.click(queueRect.x + 2, queueRect.y + 3);
+    await settle();
+    check("click on the queue empty state stages nothing", app.test.state().items.length === 0);
+    // the click focused the queue pane; hand focus back for the next phase
+    await setup.mockInput.pressKey("\u001b[Z");
+    await settle();
+  }
+
+  // --- Wheel moves the file cursor --------------------------------------------------
+  rect = app.test.rectOf("files:0");
+  if (rect) {
+    await setup.mockMouse.scroll(rect.x + 1, rect.y, "down");
+    await settle();
+    check("wheel moves the file cursor", app.test.state().filesCursor === 1);
+  }
+
+  // --- Tab cycles pane focus -----------------------------------------------------------
+  await setup.mockInput.pressKey(KeyCodes.TAB);
+  await settle();
+  check("tab moves focus to the queue", app.test.state().focus === "queue", `focus=${app.test.state().focus}`);
+  await setup.mockInput.pressKey(KeyCodes.TAB);
+  await settle();
+  check("tab moves focus to the options", app.test.state().focus === "options");
+  await setup.mockInput.pressKey(KeyCodes.TAB);
+  await settle();
+  check("tab wraps back through the rail", app.test.state().focus === "rail");
+  await setup.mockInput.pressKey(KeyCodes.TAB);
+  await settle();
+  check("tab returns to files", app.test.state().focus === "files");
+
+  // --- Screens switch with 1 / 2 ----------------------------------------------------------
+  await setup.mockInput.pressKey("2");
+  await settle();
+  check("'2' switches to Enhance", app.test.state().screen === "enhance" && frame().includes("Start enhancement"), `screen=${app.test.state().screen} focus=${app.test.state().focus}`);
+  await setup.mockInput.pressKey("1");
+  await settle();
+  check("'1' switches back to Transcribe", app.test.state().screen === "transcribe");
+
+  // --- Option cycling persists to the settings file -----------------------------------------
+  await setup.mockInput.pressKey(KeyCodes.TAB);
+  await setup.mockInput.pressKey(KeyCodes.TAB); // files -> queue -> options
+  await settle();
+  check("focus reached the options pane", app.test.state().focus === "options", `focus=${app.test.state().focus}`);
+  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // Engine: whisper-local -> faster-whisper
+  await settleLong(); // 300 ms save debounce
+  const savedRaw = await readFile(settingsFile, "utf-8");
+  check("settings file contains the changed engine", savedRaw.includes("faster-whisper"));
+  await setup.mockInput.pressKey(KeyCodes.ARROW_LEFT); // back to whisper-local
+  await settleLong();
+
+  // --- Recursive search with hotkey isolation -------------------------------------------------
+  await setup.mockInput.pressKey("p"); // options pane: not a pane key; ensures focus does not leak
+  await setup.mockInput.pressKey("\u001b[Z");
+  await setup.mockInput.pressKey("\u001b[Z"); // options -> queue -> files
+  await settle();
   await setup.mockInput.pressKey("/");
   await setup.mockInput.typeText("nested");
   await settle();
-  f = frame();
-  check("recursive search finds nested media", f.includes("nested.mp3"));
-  check("help overlay does not leak on '/'", !f.includes("media-transcriber TUI — keys"));
+  lastFrame = frame();
+  check("recursive search finds nested media", lastFrame.includes("nested.mp3"));
   await setup.mockInput.typeText("qqq");
   await settle();
-  f = frame();
-  check("'q' types into search without quitting the app", !exitedEarly && f.includes("q:quit"));
-
-  // 5. escape exits search back to the browser.
+  lastFrame = frame();
+  check("'q' types into search without quitting", !exitedEarly && lastFrame.includes("nested"));
   await setup.mockInput.pressKey(KeyCodes.ESCAPE);
   await settle();
-  f = frame();
-  check("escape returns to folder listing", f.includes("sub/"));
+  lastFrame = frame();
+  check("escape returns to folder listing", lastFrame.includes("sub/"));
 
-  // 6. space stages a file; staged count shows in the footer.
-  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // clip.wav
-  await setup.mockInput.pressKey(" ");
-  await settle();
-  f = frame();
-  check("space stages the cursor file", f.includes("1 staged"));
-
-  // 7. space on a folder stages it recursively.
-  await setup.mockInput.pressKey(KeyCodes.ARROW_UP); // sub/
-  await setup.mockInput.pressKey(" ");
-  await settle();
-  f = frame();
-  check("space on a folder stages it recursively", f.includes("2 staged"));
-
-  // 8. 'd' overlay: typing must not fire global hotkeys (q quits, r runs).
+  // --- 'd' overlay typing does not fire hotkeys; relative paths resolve --------------------------
   await setup.mockInput.pressKey("d");
   await settle();
   await setup.mockInput.typeText("quiet recordings");
   await settle();
-  f = frame();
-  check("'d' overlay typing does not quit or run", !exitedEarly && f.includes("quiet recordings"));
+  lastFrame = frame();
+  check("'d' overlay typing does not quit or run", !exitedEarly && lastFrame.includes("quiet recordings"));
   await setup.mockInput.pressKey(KeyCodes.ESCAPE);
   await settle();
-  f = frame();
-  check("escape closes the 'd' overlay without submitting", !f.includes("quiet recordings"));
-
-  // 9. 'd' resolves relative paths against the browsed directory.
+  lastFrame = frame();
+  check("escape closes the 'd' overlay without submitting", !lastFrame.includes("quiet recordings"));
   await setup.mockInput.pressKey(KeyCodes.RETURN); // cursor on sub/
   await settle();
   await setup.mockInput.pressKey("d");
@@ -131,152 +378,300 @@ try {
   await setup.mockInput.typeText("deep");
   await setup.mockInput.pressKey(KeyCodes.RETURN);
   await settle();
-  f = frame();
-  check("'d' jumps relative to the browsed folder", f.includes("nested.mp3"));
-
-  // 10. Remote-engine consent: cycling Engine onto unise reveals the
-  // 'Allow upload' toggle and warns without consent.
-  await setup.mockInput.pressKey("h"); // back to the fixture root
+  lastFrame = frame();
+  check("'d' jumps relative to the browsed folder", lastFrame.includes("nested.mp3"));
+  await setup.mockInput.pressKey("h");
   await settle();
-  await setup.mockInput.pressKey("2"); // Enhance mode
-  await setup.mockInput.pressKey(KeyCodes.TAB); // focus the form
+
+  // --- unise consent row and warning on the Enhance screen --------------------------------------
+  await setup.mockInput.pressKey("2");
+  await settle();
+  await setup.mockInput.pressKey(KeyCodes.TAB);
+  await setup.mockInput.pressKey(KeyCodes.TAB); // files -> queue -> options
+  await settle();
   await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // basic -> deepfilternet
   await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // deepfilternet -> unise
   await settle();
-  f = frame();
-  check("unise engine shows the Allow upload toggle", f.includes("unise") && f.includes("Allow upload"));
-  check("unise without consent warns about upload", f.includes("remote service"));
-  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // cursor on Allow upload
-  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // consent
+  lastFrame = frame();
+  check("unise engine shows the Allow upload toggle", lastFrame.includes("unise") && lastFrame.includes("Allow upload"));
+  check("unise without consent warns about upload", lastFrame.includes("remote service"));
+  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // unise -> basic (cycle wraps)
+  await settleLong();
+  await setup.mockInput.pressKey("1");
   await settle();
-  f = frame();
-  check("Allow upload cycles to consented", f.includes("consented"));
 
-  // 11. Staged-queue view: see everything staged across folders, unstage, clear.
-  await setup.mockInput.pressKey(KeyCodes.TAB); // form -> modes
-  await setup.mockInput.pressKey(KeyCodes.TAB); // modes -> files
+  // --- Stage one file, run it through the fake CLI -----------------------------------------------
+  await setup.mockInput.pressKey("h"); // the search phase left us in sub/
   await settle();
-  await setup.mockInput.pressKey("s"); // open the queue view
+  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // clip.wav
+  await setup.mockInput.pressKey(" ");
   await settle();
-  f = frame();
-  check("queue view lists every staged file", f.includes("Queue") && f.includes("clip.wav") && f.includes("nested.mp3"));
-  await setup.mockInput.pressKey(" "); // unstage the first (clip.wav)
-  await settle();
-  f = frame();
-  check("space unstages from the queue", f.includes("1 staged") && !f.includes("clip.wav"));
-  await setup.mockInput.pressKey("a"); // clear the rest
-  await settle();
-  f = frame();
-  check("'a' clears the queue", f.includes("queue empty"));
-  await setup.mockInput.pressKey("s"); // back to the browser
-  await settle();
-  f = frame();
-  check("'s' returns to the browser", f.includes("Files"));
+  lastFrame = frame();
+  check("space stages the cursor file", lastFrame.includes("1 added"));
 
-  // 12. Paging: Home/End/PgUp/PgDn jump through the list and the footer keeps
-  // showing where the cursor is. (Step 9 left us inside sub/.)
-  await setup.mockInput.pressKey("h");
-  await settle();
-  f = frame();
-  check("'h' climbs back to the fixture root", f.includes("clip.wav"));
-  await setup.mockInput.pressKey(KeyCodes.END);
-  await settle();
-  f = frame();
-  check("End jumps to the last row", f.includes("2/2 · 0 staged"));
-  await setup.mockInput.pressKey(KeyCodes.HOME);
-  await settle();
-  f = frame();
-  check("Home jumps to the first row", f.includes("1/2 · 0 staged"));
-  await setup.mockInput.pressKey("\u001b[6~"); // PgDn
-  await settle();
-  f = frame();
-  check("PgDn moves down a page", f.includes("2/2 · 0 staged"));
-  await setup.mockInput.pressKey("\u001b[5~"); // PgUp
-  await settle();
-  f = frame();
-  check("PgUp moves up a page", f.includes("1/2 · 0 staged"));
-
-  // 13. Engine-dependent rows: turning DeepFilterNet on reveals the tuning rows
-  // that the CLI accepts but the form could not reach.
-  await setup.mockInput.pressKey(KeyCodes.TAB); // files -> form
-  await settle();
-  await setup.mockInput.pressKey(KeyCodes.ARROW_UP); // cursor was on Allow upload
-  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // unise -> basic
-  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // basic -> deepfilternet
-  await settle();
-  f = frame();
-  check("deepfilternet reveals the DFN attenuation row", f.includes("DFN atten"));
-  check("tuning rows replace the unise consent row", !f.includes("Allow upload"));
-  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Declick
-  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // off -> on
-  await settle();
-  f = frame();
-  check("Declick toggles on in the form", /Declick\s+on/.test(f));
-
-  // 13b. The transcribe-cpp backend reaches its model-file path and the Cohere
-  // transcript style through form rows.
-  await setup.mockInput.pressKey("1"); // Transcribe
-  await settle();
-  for (let i = 0; i < 12; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_UP); // Backend, the first row
-  for (let i = 0; i < 6; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // -> transcribe-cpp
-  await settle();
-  f = frame();
-  check("backend cycles onto transcribe-cpp", f.includes("transcribe-cpp") && f.includes("Model path") && f.includes("(search or download)"));
-  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Model
-  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Model path
-  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Style
-  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // clean -> verbatim
-  await settle();
-  f = frame();
-  check("Style cycles to verbatim", /Style\s+verbatim/.test(f));
-
-  // Cursor parked on the last Transcribe row; switching to the shorter Enhance
-  // form must clamp it instead of indexing past the rows.
-  await setup.mockInput.pressKey("1"); // Transcribe
-  await settle();
-  for (let i = 0; i < 10; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN);
-  await setup.mockInput.pressKey("2"); // Enhance: fewer rows
-  await settle();
-  await setup.mockInput.pressKey(KeyCodes.ARROW_LEFT);
-  await settle();
-  f = frame();
-  check("shrinking rows clamps a stale form cursor", !exitedEarly && f.includes("no report"));
-
-  // 14. A plain 'r' on an empty queue explains itself and advertises 'R'.
   await setup.mockInput.pressKey("r");
   await settle();
-  f = frame();
-  check("'r' on an empty queue asks for files", f.includes("No files selected"));
-  check("run hint advertises the rerun-all key", f.includes("R: rerun all"));
+  lastFrame = frame();
+  const runCallIdx = callIndex(["transcribe"]);
+  check("'r' spawns the CLI with --json", runCallIdx >= 0 && callsMade[runCallIdx]?.args.includes("--json"));
+  check("the Start button turns into Stop", lastFrame.includes("Stop"));
+  if (runCallIdx >= 0) {
+    callsMade[runCallIdx]!.onStderrLine?.(JSON.stringify({ event: "step_start", file: join(dir, "clip.wav"), step: "transcribe" }));
+    callsMade[runCallIdx]!.onStderrLine?.(JSON.stringify({ event: "step_progress", file: join(dir, "clip.wav"), step: "transcribe", current: 1, total: 2 }));
+    await settle();
+    lastFrame = frame();
+    check("the step line names the file", lastFrame.includes("Transcribing"));
+    callsMade[runCallIdx]!.resolve({ code: 0, stdout: transcribeSuccess() });
+    await settle();
+    await settle();
+    lastFrame = frame();
+    check("a finished run marks the row done", lastFrame.includes("Run done: 1 ok"));
+  }
 
-  // 15. A folder deleted behind our back: say why, then fall back to the parent.
+  // --- Stage a folder recursively, then page -------------------------------------------------------
+  await setup.mockInput.pressKey(KeyCodes.ARROW_UP); // sub/
+  await setup.mockInput.pressKey(" ");
+  await settle();
+  lastFrame = frame();
+  check("space on a folder stages it recursively", lastFrame.includes("· 2 added"));
+
+  await setup.mockInput.pressKey(KeyCodes.HOME);
+  await settle();
+  lastFrame = frame();
+  check("Home jumps to the first row", lastFrame.includes("1/2 · 2 added"));
+  await setup.mockInput.pressKey(KeyCodes.END);
+  await settle();
+  lastFrame = frame();
+  check("End jumps to the last row", lastFrame.includes("2/2 · 2 added"));
+  await setup.mockInput.pressKey("\u001b[5~"); // PgUp
+  await settle();
+  lastFrame = frame();
+  check("PgUp moves up a page", lastFrame.includes("1/2 · 2 added"));
+
+  // --- A failed run shows its error in the queue bottom title ---------------------------------------
+  // Only sub/deep/nested.mp3 is still pending; the run is one file long.
+  await setup.mockInput.pressKey("r");
+  await settle();
+  const failIdx = lastCallIndex(["transcribe"]);
+  check("the rerun targets the pending file", failIdx > runCallIdx);
+  if (failIdx >= 0) {
+    callsMade[failIdx]!.resolve({
+      code: 1,
+      stdout: JSON.stringify({ error: "config_error", message: "engine exploded" }),
+    });
+    await settle();
+    await settle();
+    lastFrame = frame();
+    check("a failed run marks the row failed", lastFrame.includes("Run done: 0 ok · 1 failed"));
+    // select the failed row in the queue so its error shows in the bottom title
+    await setup.mockInput.pressKey(KeyCodes.TAB); // focus queue
+    await settle();
+    await setup.mockInput.pressKey(KeyCodes.END);
+    await settle();
+    lastFrame = frame();
+    check("the queue bottom title explains the failure", lastFrame.includes("engine exploded"));
+  }
+
+  // --- 'v' opens the viewer with the transcript ------------------------------------------------------
+  await setup.mockInput.pressKey(KeyCodes.HOME); // back to the done transcript
+  await settle();
+  await setup.mockInput.pressKey("v");
+  await settle();
+  lastFrame = frame();
+  check("'v' opens the viewer with the transcript", lastFrame.includes("hello transcript"));
+  await setup.mockInput.pressKey(KeyCodes.ESCAPE);
+  await settle();
+  lastFrame = frame();
+  check("escape closes the viewer", !lastFrame.includes("hello transcript"));
+
+  // --- F1 opens help ----------------------------------------------------------------------------------
+  await setup.mockInput.pressKey(KeyCodes.F1);
+  await settle();
+  lastFrame = frame();
+  check("F1 opens the help overlay", lastFrame.includes("Command palette") && lastFrame.includes("Help"));
+  await setup.mockInput.pressKey(KeyCodes.ESCAPE);
+  await settle();
+  lastFrame = frame();
+  check("escape closes help", !lastFrame.includes("esc closes"));
+
+  // --- Command palette ----------------------------------------------------------------------------------
+  await setup.mockInput.pressKey("\x0b"); // ctrl+k
+  await settle();
+  lastFrame = frame();
+  check("ctrl+k opens the command palette", lastFrame.includes("Type a command") && lastFrame.includes("Command palette"));
+  await setup.mockInput.typeText("help");
+  await settle();
+  lastFrame = frame();
+  check("the palette narrows by query", lastFrame.includes("Help") && !lastFrame.includes("Reset all settings"));
+  await setup.mockInput.pressKey(KeyCodes.RETURN);
+  await settle();
+  lastFrame = frame();
+  check("running a palette command opens its target", lastFrame.includes("esc closes") || lastFrame.includes("Anywhere"));
+  await setup.mockInput.pressKey(KeyCodes.ESCAPE);
+  await settle();
+
+  // --- ctrl+c during a run asks before quitting ---------------------------------------------------------
+  await setup.mockInput.pressKey("R"); // rerun everything; both files spawn calls
+  await settle();
+  await setup.mockInput.pressKey("\u0003"); // ctrl+c
+  await settle();
+  await settle();
+  lastFrame = frame();
+  check("ctrl+c during a run asks before quitting", lastFrame.includes("Stop and quit"));
+  await setup.mockInput.pressKey("n");
+  await settleLong();
+  // let the rerun finish so the app idles again
+  for (let sweep = 0; sweep < 3; sweep += 1) {
+    for (const call of callsMade) {
+      if (call.args[0] === "transcribe") call.resolve({ code: 0, stdout: transcribeSuccess() });
+    }
+    await settleLong();
+  }
+  check("'n' keeps the app running", !exitedEarly);
+
+  // --- Models screen -------------------------------------------------------------------------------------
+  await setup.mockInput.pressKey("3");
+  await settle();
+  await settle();
+  lastFrame = frame();
+  const scanIdx = callIndex(["models", "scan"]);
+  check("entering Models starts a scan", scanIdx >= 0);
+  check("the scan lists the found model files", lastFrame.includes("cohere-transcribe-2.0") && lastFrame.includes("parakeet-ultra"));
+  check("the models badge shows the file count", lastFrame.includes("✓2"));
+  const modelRow = app.test.rectOf("models:2");
+  if (modelRow) {
+    await setup.mockMouse.click(modelRow.x + 1, modelRow.y);
+    await settle();
+    lastFrame = frame();
+    check("clicking a model row shows its path in Details", lastFrame.includes("/models/parakeet-F16.gguf"));
+  }
+  await setup.mockInput.pressKey("C");
+  await settle();
+  const copyIdx = callIndex(["models", "copy"]);
+  check("'C' copies into the app cache", copyIdx >= 0 && (callsMade[copyIdx]?.args.join(" ").startsWith("models copy parakeet-ultra /models/parakeet-F16.gguf") ?? false));
+  await setup.mockInput.pressKey("x");
+  await settle();
+  lastFrame = frame();
+  check("'x' switches to the other-models list", lastFrame.includes("Other speech models") && lastFrame.includes("Whisper large-v3"));
+  await setup.mockInput.pressKey("x");
+  await setup.mockInput.pressKey("1");
+  await settle();
+
+  // --- Setup screen ----------------------------------------------------------------------------------------
+  const doctorCallsBefore = callsMade.filter(call => call.args[0] === "doctor").length;
+  await setup.mockInput.pressKey("4");
+  await settle();
+  await settle();
+  lastFrame = frame();
+  check("Setup lists ffmpeg as available", lastFrame.includes("✓ ffmpeg") && lastFrame.includes("Dependencies"));
+  for (let i = 0; i < 3; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Dependencies, ffmpeg, ffprobe skipped -> whisper-local
+  await settle();
+  await setup.mockInput.pressKey("i");
+  await settle();
+  const planIdx = callIndex(["setup", "whisper-local", "--json"]);
+  check("'i' reads the install options", planIdx >= 0);
+  await settle();
+  lastFrame = frame();
+  check("the plan shows its install options", lastFrame.includes("Install openai-whisper with uv tool"));
+  await setup.mockInput.pressKey(KeyCodes.TAB); // focus the actions pane
+  await settle();
+  await setup.mockInput.pressKey(KeyCodes.RETURN);
+  await settle();
+  lastFrame = frame();
+  check("return asks before running an installer", lastFrame.includes("Run this installer?"));
+  await setup.mockInput.pressKey("y");
+  await settle();
+  await settle();
+  const installIdx = callIndex(["setup", "whisper-local", "--install"]);
+  check("'y' runs the chosen installer", installIdx >= 0 && callsMade[installIdx]?.args.join(" ").startsWith("setup whisper-local --install uv-tool --json"));
+  lastFrame = frame();
+  check("the installer output lands in the log", lastFrame.includes("pretend installer: resolved 5 packages"));
+  await settleLong();
+  lastFrame = frame();
+  const doctorCallsAfter = callsMade.filter(call => call.args[0] === "doctor").length;
+  check("a finished install re-checks the machine", doctorCallsAfter > doctorCallsBefore);
+  await setup.mockInput.pressKey("1");
+  await settle();
+
+  // --- Settings screen -------------------------------------------------------------------------------------
+  await setup.mockInput.pressKey("5");
+  await settle();
+  lastFrame = frame();
+  check("Settings lists the section headers", lastFrame.includes("Transcription") && lastFrame.includes("Enhancement tuning") && lastFrame.includes("Interface") && lastFrame.includes("About"));
+
+  // Language rejects 'english' and the file stays untouched
+  for (let i = 0; i < 3; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // header skipped -> Engine -> Model -> Language
+  await settle();
+  await setup.mockInput.pressKey(KeyCodes.RETURN); // open the input overlay
+  await settle();
+  await setup.mockInput.typeText("english");
+  await setup.mockInput.pressKey(KeyCodes.RETURN);
+  await settle();
+  lastFrame = frame();
+  check("an invalid language warns by name", lastFrame.includes("Not a valid value for Language"));
+
+  // Theme cycles to light and persists (16 selectable rows below Language)
+  for (let i = 0; i < 16; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // to Theme
+  await settle();
+  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT);
+  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT);
+  await settleLong();
+  const themedRaw = await readFile(settingsFile, "utf-8").catch(error => `READ FAILED: ${String(error)}`);
+  check("the theme persists to the settings file", themedRaw.includes('"theme": "light"'), themedRaw.slice(0, 200));
+  await setup.mockInput.pressKey(KeyCodes.ARROW_LEFT); // light -> dark -> auto (leave theme alone)
+  await setup.mockInput.pressKey(KeyCodes.ARROW_LEFT);
+  await settleLong();
+  // Check for updates records the call and reveals the install action
+  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN);
+  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Version -> Check for updates
+  await settle();
+  await setup.mockInput.pressKey(KeyCodes.RETURN);
+  await settleLong();
+  const updateIdx = callIndex(["update", "--check"]);
+  check("'Check for updates' queries npm", updateIdx >= 0 && callsMade[updateIdx]?.args.join(" ").startsWith("update --check --json"));
+  await setup.mockInput.pressKey(KeyCodes.END); // scroll to the bottom rows
+  await settle();
+  lastFrame = frame();
+  check("an available update adds the Install update row", lastFrame.includes("Install update") && lastFrame.includes("Update available"));
+  await setup.mockInput.pressKey("1");
+  await settle();
+
+  // --- Deleted folder climbs to the parent ----------------------------------------------------------------
   const gone = join(dir, "gone");
   await mkdir(gone);
   await writeFile(join(gone, "inside.wav"), "x");
-  await setup.mockInput.pressKey(KeyCodes.TAB); // form -> modes
-  await setup.mockInput.pressKey(KeyCodes.TAB); // modes -> files
+  await settle(); // focus is on the files pane after the screen switch
   await setup.mockInput.pressKey("g"); // reload so gone/ appears
   await settle();
-  f = frame();
-  check("reload lists the new folder", f.includes("gone/"));
+  await settle();
+  lastFrame = frame();
+  check("reload lists the new folder", lastFrame.includes("gone/"));
   await setup.mockInput.pressKey(KeyCodes.RETURN); // folders sort first: gone/
   await settle();
-  f = frame();
-  check("entering the temporary folder lists its file", f.includes("inside.wav"));
+  lastFrame = frame();
+  check("entering the temporary folder lists its file", lastFrame.includes("inside.wav"));
   await rm(gone, { recursive: true, force: true });
-  await setup.mockInput.pressKey("g"); // reload the now-deleted folder
+  await setup.mockInput.pressKey("g");
   await settle();
   await settle();
-  f = frame();
-  check("deleted folder explains and climbs to the parent", !exitedEarly && f.includes("going to parent"));
-  check("parent listing is restored", f.includes("clip.wav"));
+  lastFrame = frame();
+  check("deleted folder explains and climbs to the parent", !exitedEarly && lastFrame.includes("Can't read"));
+  check("parent listing is restored", lastFrame.includes("clip.wav"));
 
-  // 16. final escape; teardown below (app still running normally).
-  await setup.mockInput.pressKey(KeyCodes.ESCAPE);
+  // let any rerun still in flight finish so teardown is quiet: the run loop
+  // spawns the next file only after the previous call resolves, so sweep twice
+  for (let sweep = 0; sweep < 3; sweep += 1) {
+    for (const call of callsMade) {
+      if (call.args[0] === "transcribe") call.resolve({ code: 0, stdout: transcribeSuccess() });
+    }
+    await new Promise(resolve => setTimeout(resolve, 120));
+  }
   await setup.renderOnce();
 } finally {
   app.destroy();
+  delete process.env["MEDIA_TRANSCRIBER_CONFIG"];
   await rm(dir, { recursive: true, force: true });
+  await rm(settingsFile, { recursive: true, force: true });
 }
 
 console.log(failures === 0 ? "\nbrowser smoke: all checks passed" : `\nbrowser smoke: ${failures} failure(s)`);

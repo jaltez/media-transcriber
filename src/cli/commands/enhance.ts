@@ -4,6 +4,7 @@ import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { configSchema } from "../../config/schema.js";
+import { effective, loadSettingsForCli } from "../../config/settings.js";
 import { checkFfmpeg } from "../../deps/ffmpeg.js";
 import {
   getEnhancer,
@@ -86,8 +87,9 @@ Examples:
   $ media-transcriber enhance in.wav --report                  Also write an enhancement report
   $ media-transcriber doctor --enhancer deepfilternet          Check enhancer readiness
 `)
-  .action(async (input: string, output: string | undefined, opts: EnhanceCommandOptions) => {
+  .action(async (input: string, output: string | undefined, opts: EnhanceCommandOptions, command: Command) => {
     const jsonMode = opts.json === true;
+    const settings = await loadSettingsForCli(jsonMode);
     const fail = (error: string, message: string, exitCode: number, extra?: Record<string, unknown>): never => {
       if (jsonMode) {
         console.log(JSON.stringify({ error, message, ...extra }));
@@ -110,7 +112,7 @@ Examples:
       }
     }
 
-    const outputFolder = output ?? (isSingleFile ? dirname(input) : null);
+    const outputFolder = output ?? (settings.enhance.outputDir || undefined) ?? (isSingleFile ? dirname(input) : null);
     if (!outputFolder) {
       const msg = "Output folder is required when enhancing a directory.\n" + pc.gray("Usage: media-transcriber enhance <folder> <output>");
       if (jsonMode) {
@@ -126,7 +128,8 @@ Examples:
     const ffmpegStatusPromise = checkFfmpeg();
 
     registerBuiltinEnhancers();
-    const enhancerName = (opts.enhancer ?? "basic").trim().toLowerCase();
+    const enhancerRequested = effective(command, "enhancer", opts.enhancer ?? "basic", settings.enhance.engine, "basic");
+    const enhancerName = enhancerRequested.trim().toLowerCase();
     const enhancer = getEnhancer(enhancerName);
     if (!enhancer) {
       const available = listEnhancers().join(", ");
@@ -149,12 +152,12 @@ Examples:
 
     const config = configSchema.parse({
       enhancer: enhancerName,
-      enhanceProfile: opts.enhanceProfile ?? "master",
+      enhanceProfile: effective(command, "enhanceProfile", opts.enhanceProfile, settings.enhance.profile, "master"),
       enhanceOptions: {
-        declick: opts.declick === true,
-        humNotch: opts.humNotch !== false,
-        howlNotch: opts.howlNotch === true,
-        dfnAttenLimDb: opts.dfnAtten,
+        declick: effective(command, "declick", opts.declick === true, settings.enhanceOptions.declick, false),
+        humNotch: effective(command, "humNotch", opts.humNotch !== false, settings.enhanceOptions.humNotch, true),
+        howlNotch: effective(command, "howlNotch", opts.howlNotch === true, settings.enhanceOptions.howlNotch, false),
+        dfnAttenLimDb: effective(command, "dfnAtten", opts.dfnAtten, settings.enhanceOptions.dfnAtten, undefined),
       },
       allowUpload,
     });
@@ -245,7 +248,8 @@ Examples:
         const finalOutput = join(outputFolder, `${baseName}_enhanced.wav`);
         await rename(outputFile, finalOutput);
 
-        if (opts.report) {
+        const writeReport = effective(command, "report", opts.report === true, settings.enhance.report, false);
+        if (writeReport) {
           const reportFile = join(outputFolder, `${baseName}_enhancement.json`);
           await writeFile(reportFile, JSON.stringify({ ...report, outputFile: finalOutput }, null, 2));
           if (!jsonMode) {

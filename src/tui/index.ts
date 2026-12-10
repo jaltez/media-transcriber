@@ -36,9 +36,11 @@ function findBun(): string | null {
   return null;
 }
 
-function respawn(runtime: string, runtimeArgs: string[]): number {
+function respawn(runtime: string, runtimeArgs: string[], startDir?: string): number {
   const entry = process.argv[1]!;
-  const result = spawnSync(runtime, [...runtimeArgs, entry, "tui"], {
+  const childArgs = [...runtimeArgs, entry, "tui"];
+  if (startDir) childArgs.push(startDir);
+  const result = spawnSync(runtime, childArgs, {
     stdio: "inherit",
     env: process.env,
   });
@@ -49,6 +51,25 @@ function respawn(runtime: string, runtimeArgs: string[]): number {
   return result.status ?? ExitCode.GENERAL_ERROR;
 }
 
+/** True when the current process (or a Bun on PATH) can run the TUI. */
+export function tuiRuntimeAvailable(): boolean {
+  const bunVersion = process.versions.bun;
+  if (bunVersion) return atLeast(bunVersion, BUN_MIN);
+  if (
+    atLeast(process.versions.node, NODE_MIN)
+    && process.execArgv.some((arg) => arg.includes("experimental-ffi"))
+  ) {
+    return true;
+  }
+  return findBun() !== null;
+}
+
+export const TUI_RUNTIME_NOTE = [
+  "This terminal cannot open the interactive UI yet: it needs Bun >= 1.3.14 (https://bun.sh) or Node.js >= 26.4 started with --experimental-ffi.",
+  "",
+  "Every other command above works on your current runtime.",
+].join("\n");
+
 const INCOMPATIBLE_MESSAGE = `
 The interactive TUI requires a runtime with OpenTUI native support:
   • Bun >= 1.3.14            (recommended: bun install -y bun; or https://bun.sh)
@@ -57,38 +78,38 @@ The interactive TUI requires a runtime with OpenTUI native support:
 Every other media-transcriber command works on your current runtime.
 `.trim();
 
-export async function runTui(): Promise<number> {
+export async function runTui(startDir?: string): Promise<number> {
   const bunVersion = process.versions.bun;
 
   if (bunVersion) {
     if (!atLeast(bunVersion, BUN_MIN)) {
       const bun = findBun();
-      if (bun) return respawn(bun, []);
+      if (bun) return respawn(bun, [], startDir);
       console.error(INCOMPATIBLE_MESSAGE);
       return ExitCode.MISSING_DEPENDENCY;
     }
-    return launchApp();
+    return launchApp(startDir);
   }
 
   const nodeVersion = process.versions.node;
   if (atLeast(nodeVersion, NODE_MIN)) {
     const hasFfiFlag = process.execArgv.some((arg) => arg.includes("experimental-ffi"));
     if (!hasFfiFlag) {
-      return respawn(process.execPath, ["--experimental-ffi"]);
+      return respawn(process.execPath, ["--experimental-ffi"], startDir);
     }
-    return launchApp();
+    return launchApp(startDir);
   }
 
   const bun = findBun();
-  if (bun) return respawn(bun, []);
+  if (bun) return respawn(bun, [], startDir);
   console.error(INCOMPATIBLE_MESSAGE);
   return ExitCode.MISSING_DEPENDENCY;
 }
 
-async function launchApp(): Promise<number> {
+async function launchApp(startDir?: string): Promise<number> {
   try {
     const { runTuiApp } = await import("./app.js");
-    return await runTuiApp();
+    return await runTuiApp(startDir);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes("opentui") || message.includes("native") || message.includes("ffi")) {

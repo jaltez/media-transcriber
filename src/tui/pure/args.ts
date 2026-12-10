@@ -1,4 +1,6 @@
+import { basename } from "node:path";
 import type { ProgressEvent } from "../../types/index.js";
+import type { Settings } from "../../config/settings.js";
 
 /**
  * Bridge between the TUI and the CLI: build the argv for a child
@@ -40,8 +42,6 @@ function tuningArgs(tuning: EnhanceTuning, enhancer: string): string[] {
 export interface TranscribeForm extends EnhanceTuning {
   backend: string;
   model: string;
-  /** Model file for backends that load one; empty searches or downloads */
-  modelPath: string;
   /** Cohere Transcribe output style; the CLI default is clean */
   style: "clean" | "verbatim";
   preset: string;
@@ -51,43 +51,8 @@ export interface TranscribeForm extends EnhanceTuning {
   enhancer: "none" | "basic" | "deepfilternet" | "unise";
   enhanceProfile: "asr" | "master";
   allowUpload: boolean;
-  splitThreshold: string;
-}
-
-export const DEFAULT_TRANSCRIBE_FORM: TranscribeForm = {
-  ...DEFAULT_ENHANCE_TUNING,
-  backend: "whisper-local",
-  model: "",
-  modelPath: "",
-  style: "clean",
-  preset: "",
-  formats: "txt,srt",
-  outputDir: "",
-  device: "auto",
-  enhancer: "none",
-  allowUpload: false,
-  enhanceProfile: "asr",
-  splitThreshold: "",
-};
-
-export function buildTranscribeArgs(form: TranscribeForm, inputFile: string): string[] {
-  const args = ["transcribe", inputFile, "--json"];
-  if (form.backend) args.push("-b", form.backend);
-  if (form.model.trim()) args.push("-m", form.model.trim());
-  if (form.modelPath.trim()) args.push("--model-path", form.modelPath.trim());
-  if (form.style !== "clean") args.push("--style", form.style);
-  if (form.preset) args.push("--preset", form.preset);
-  if (form.formats.trim()) args.push("-f", form.formats.trim());
-  if (form.outputDir.trim()) args.push(form.outputDir.trim());
-  if (form.device !== "auto") args.push("-d", form.device);
-  if (form.enhancer !== "none") args.push("--enhance", form.enhancer);
-  if (form.enhancer !== "none" && form.enhanceProfile !== "asr") {
-    args.push("--enhance-profile", form.enhanceProfile);
-  }
-  if (form.enhancer !== "none") args.push(...tuningArgs(form, form.enhancer));
-  if (form.splitThreshold.trim()) args.push("--split-threshold", form.splitThreshold.trim());
-  if (form.allowUpload) args.push("--allow-upload");
-  return args;
+  /** ISO language hint (transcribe.cpp); empty lets the model detect it */
+  language: string;
 }
 
 export interface EnhanceForm extends EnhanceTuning {
@@ -98,14 +63,96 @@ export interface EnhanceForm extends EnhanceTuning {
   report: boolean;
 }
 
-export const DEFAULT_ENHANCE_FORM: EnhanceForm = {
-  ...DEFAULT_ENHANCE_TUNING,
-  enhancer: "basic",
-  profile: "master",
-  outputDir: "",
-  allowUpload: false,
-  report: true,
-};
+/** The saved defaults become the run forms; upload consent stays per run. */
+export function transcribeFormFromSettings(settings: Settings): TranscribeForm {
+  return {
+    declick: settings.enhanceOptions.declick,
+    humNotch: settings.enhanceOptions.humNotch,
+    howlNotch: settings.enhanceOptions.howlNotch,
+    dfnAtten: String(settings.enhanceOptions.dfnAtten ?? "off") as DfnAtten,
+    backend: settings.transcribe.backend,
+    model: settings.transcribe.model,
+    style: settings.transcribe.style,
+    preset: "",
+    formats: settings.transcribe.formats.join(","),
+    outputDir: settings.transcribe.outputDir,
+    device: settings.transcribe.device,
+    enhancer: settings.transcribe.enhancer,
+    enhanceProfile: settings.transcribe.enhanceProfile,
+    allowUpload: false,
+    language: settings.transcribe.language,
+  };
+}
+
+export function enhanceFormFromSettings(settings: Settings): EnhanceForm {
+  return {
+    declick: settings.enhanceOptions.declick,
+    humNotch: settings.enhanceOptions.humNotch,
+    howlNotch: settings.enhanceOptions.howlNotch,
+    dfnAtten: String(settings.enhanceOptions.dfnAtten ?? "off") as DfnAtten,
+    enhancer: settings.enhance.engine,
+    profile: settings.enhance.profile,
+    outputDir: settings.enhance.outputDir,
+    allowUpload: false,
+    report: settings.enhance.report,
+  };
+}
+
+/** Write the run forms back into a draft Settings object; everything else kept. */
+export function settingsFromForms(settings: Settings, transcribe: TranscribeForm, enhance: EnhanceForm): Settings {
+  const formats = transcribe.formats
+    .split(",")
+    .map(part => part.trim())
+    .filter((part): part is "txt" | "srt" => part === "txt" || part === "srt");
+  return {
+    ...settings,
+    transcribe: {
+      ...settings.transcribe,
+      backend: transcribe.backend,
+      model: transcribe.model,
+      language: transcribe.language,
+      style: transcribe.style,
+      formats: formats.length > 0 ? formats : settings.transcribe.formats,
+      outputDir: transcribe.outputDir,
+      device: transcribe.device,
+      enhancer: transcribe.enhancer,
+      enhanceProfile: transcribe.enhanceProfile,
+    },
+    enhance: {
+      ...settings.enhance,
+      engine: enhance.enhancer,
+      profile: enhance.profile,
+      outputDir: enhance.outputDir,
+      report: enhance.report,
+    },
+    enhanceOptions: {
+      ...settings.enhanceOptions,
+      declick: transcribe.declick,
+      humNotch: transcribe.humNotch,
+      howlNotch: transcribe.howlNotch,
+      dfnAtten: enhance.dfnAtten === "off" ? undefined : Number(enhance.dfnAtten),
+    },
+  };
+}
+
+export function buildTranscribeArgs(form: TranscribeForm, inputFile: string): string[] {
+  const args = ["transcribe", inputFile, "--json"];
+  if (form.backend) args.push("-b", form.backend);
+  if (form.model.trim()) args.push("-m", form.model.trim());
+  if (form.style !== "clean") args.push("--style", form.style);
+  if (form.preset) args.push("--preset", form.preset);
+  if (form.formats.trim()) args.push("-f", form.formats.trim());
+  if (form.outputDir.trim()) args.push(form.outputDir.trim());
+  if (form.device !== "auto") args.push("-d", form.device);
+  if (form.enhancer !== "none") args.push("--enhance", form.enhancer);
+  if (form.enhancer !== "none" && form.enhanceProfile !== "asr") {
+    args.push("--enhance-profile", form.enhanceProfile);
+  }
+  if (form.enhancer !== "none") args.push(...tuningArgs(form, form.enhancer));
+  if (form.language.trim()) args.push("--language", form.language.trim());
+  if (form.allowUpload) args.push("--allow-upload");
+  return args;
+}
 
 export function buildEnhanceArgs(form: EnhanceForm, inputFile: string): string[] {
   const args = ["enhance", inputFile, "--json"];
@@ -168,9 +215,66 @@ function shortName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
+export const STEP_LABELS: Record<string, string> = {
+  convert: "Converting audio",
+  check_duration: "Measuring",
+  split: "Splitting",
+  enhance: "Enhancing",
+  transcribe: "Transcribing",
+  merge: "Merging parts",
+  copy_output: "Writing output",
+};
+
+/**
+ * One-line status for the workbench while a file is in flight. Step events
+ * only; transcribe names the file so long models stay identifiable.
+ */
+export function stepLine(event: ProgressEvent): string | null {
+  if (event.event !== "step_start" && event.event !== "step_progress") return null;
+  const label = STEP_LABELS[event.step] ?? event.step;
+  const filePart = event.step === "transcribe" && "file" in event ? ` ${basename(event.file)}` : "";
+  const message = event.message ? ` · ${event.message}` : "";
+  return `${label}${filePart}${message}`;
+}
+
+/** A text meter: █ for the filled part, ░ for the rest. */
+export function meter(fraction: number, width: number): string {
+  const clamped = Math.min(1, Math.max(0, fraction));
+  const filled = Math.round(clamped * width);
+  return "█".repeat(filled) + "░".repeat(Math.max(0, width - filled));
+}
+
+/** mm:ss under an hour, h:mm:ss from then on. */
+export function formatElapsed(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const two = (n: number): string => String(n).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${two(mins)}:${two(secs)}` : `${two(mins)}:${two(secs)}`;
+}
+
+/** Fit text into width cells, keeping the head; the tail becomes `…`. */
+export function truncateEnd(text: string, width: number): string {
+  if (width <= 0) return "";
+  if (text.length <= width) return text;
+  if (width === 1) return text.slice(0, 1);
+  return text.slice(0, width - 1) + "…";
+}
+
+/** Fit text into width cells, keeping the tail; the head becomes `…`. */
+export function truncateStart(text: string, width: number): string {
+  if (width <= 0) return "";
+  if (text.length <= width) return text;
+  if (width === 1) return text.slice(-1);
+  return "…" + text.slice(-(width - 1));
+}
+
 export interface RunOutcome {
   success: boolean;
   output?: string;
+  /** Every result file that exists, txt before srt before enhancement wav. */
+  outputs: string[];
   reportPath?: string;
   error?: string;
 }
@@ -202,64 +306,22 @@ export function parseRunOutcome(stdout: string): RunOutcome {
     const file = parsed.files?.[0];
     if (!file) {
       if (typeof parsed.error === "string") {
-        return { success: false, error: parsed.message ?? parsed.error };
+        return { success: false, outputs: [], error: parsed.message ?? parsed.error };
       }
-      return { success: false, error: "no result from child" };
+      return { success: false, outputs: [], error: "no result from child" };
     }
-    if (!file.success) return { success: false, error: file.error };
+    if (!file.success) return { success: false, outputs: [], error: file.error };
     const enhanced = file.enhancement?.outputFile;
+    const outputs = [file.output?.txt, file.output?.srt, enhanced].filter(
+      (candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
+    );
     return {
       success: true,
-      output: enhanced ?? file.output?.txt ?? file.output?.srt ?? undefined,
+      output: outputs[0],
+      outputs,
       reportPath: enhanced ? enhancementReportPath(enhanced) : undefined,
     };
   } catch {
-    return { success: false, error: "unreadable child output" };
-  }
-}
-
-/**
- * Render the JSON report of `doctor --all --json` as the TUI's Doctor pane.
- */
-export function renderDoctorReport(stdout: string): string {
-  interface DoctorModel {
-    model: { id: string };
-    status: string;
-    error?: string;
-  }
-
-  try {
-    const report = JSON.parse(stdout.trim()) as {
-      ready?: boolean;
-      dependencies?: { ffmpeg?: { available?: boolean }; ffprobe?: { available?: boolean } };
-      backends?: Array<{
-        displayName?: string;
-        available?: boolean;
-        error?: string;
-        models?: DoctorModel[];
-      }>;
-      enhancers?: Array<{ displayName?: string; available?: boolean; error?: string }>;
-    };
-    const mark = (ok?: boolean) => (ok ? "✓" : "✗");
-    const lines = [
-      `ffmpeg ${mark(report.dependencies?.ffmpeg?.available)}   ffprobe ${mark(report.dependencies?.ffprobe?.available)}   ready: ${report.ready ? "yes" : "no"}`,
-      "",
-      "Backends:",
-    ];
-    for (const backend of report.backends ?? []) {
-      lines.push(`  ${mark(backend.available)} ${backend.displayName}${backend.available ? "" : ` — ${backend.error ?? "unavailable"}`}`);
-      for (const model of backend.models ?? []) {
-        const note = model.status === "error" ? ` — ${model.error ?? "unresolved"}`
-          : model.status === "download" ? " — downloads on first use" : "";
-        lines.push(`      ${model.model.id}${note}`);
-      }
-    }
-    lines.push("", "Enhancers:");
-    for (const enhancer of report.enhancers ?? []) {
-      lines.push(`  ${mark(enhancer.available)} ${enhancer.displayName}${enhancer.available ? "" : ` — ${enhancer.error ?? "unavailable"}`}`);
-    }
-    return lines.join("\n");
-  } catch {
-    return "Doctor run failed or produced unreadable output.";
+    return { success: false, outputs: [], error: "unreadable child output" };
   }
 }

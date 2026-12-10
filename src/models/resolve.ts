@@ -111,6 +111,17 @@ export async function saveModelPointer(model: string, path: string): Promise<voi
   await writeFile(file, JSON.stringify(pointers, null, 2) + "\n", "utf-8");
 }
 
+/** Remove a saved path; the model searches and downloads again. Returns whether one existed. */
+export async function deleteModelPointer(model: string): Promise<boolean> {
+  const pointers = await readModelPointers();
+  if (!(model in pointers)) return false;
+  delete pointers[model];
+  const file = modelPointersFile();
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify(pointers, null, 2) + "\n", "utf-8");
+  return true;
+}
+
 /** The outcome of bringing a model's file into the own cache */
 export interface CopiedModel {
   model: CatalogModel;

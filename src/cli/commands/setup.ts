@@ -10,29 +10,9 @@ import {
   registerBuiltinBackends,
 } from "../../backends/registry.js";
 import type { TranscriptionBackend } from "../../backends/types.js";
-import { configSchema, defaultConfig } from "../../config/schema.js";
-import { checkCommand } from "../../deps/checker.js";
+import { configSchema } from "../../config/schema.js";
 import { invalidateProbeCache } from "../../deps/cache.js";
 import { checkFfmpeg, resetFfmpegCheck } from "../../deps/ffmpeg.js";
-import {
-  discoverLocalWhisper,
-  findPythonCommand,
-} from "../../deps/whisper.js";
-import { discoverDeepFilterNet } from "../../deps/deepfilternet.js";
-import { discoverParakeet } from "../../deps/parakeet.js";
-import { discoverFasterWhisper } from "../../deps/faster-whisper.js";
-import { discoverWhisperCpp, WHISPERCPP_COMMAND_ENV } from "../../deps/whisper-cpp.js";
-import {
-  discoverGranite,
-  discoverVoxtral,
-  GRANITE_UV_PACKAGES,
-  VOXTRAL_UV_PACKAGES,
-} from "../../deps/speech-lm.js";
-import {
-  discoverTranscribeCpp,
-  transcribeCppPackages,
-  TRANSCRIBE_CPP_VERSION,
-} from "../../deps/transcribe-cpp.js";
 import { describeModelResolution } from "../model-status.js";
 import {
   getEnhancer,
@@ -40,85 +20,301 @@ import {
   registerBuiltinEnhancers,
 } from "../../enhancers/registry.js";
 import type { AudioEnhancer } from "../../enhancers/types.js";
+import type { InstallOption } from "../setup-plan.js";
 import { ExitCode } from "../../types/index.js";
+import {
+  buildSetupPlan,
+  planToJson,
+  runSetupInstall,
+  SPEECH_LM_SETUPS,
+  UnknownSetupTargetError,
+  type SetupPlan,
+} from "../setup-plan.js";
 
-interface InstallOption {
-  id: string;
-  label: string;
-  command: string;
-  args: string[];
-  display: string;
-  availabilityCommand: string;
-  availabilityArgs?: string[];
-  /** Optional second command to run after this one succeeds (e.g. pipx inject) */
-  followUp?: InstallOption;
-}
+const PATH_NOTE = "If your installer changed PATH, restart the terminal before retrying if discovery still fails.";
 
 export const setupCommand = new Command("setup")
   .description("Guided setup for dependencies and backend readiness")
-  .argument("[backend]", "Backend or enhancer to set up: whisper-local, faster-whisper, whisper-cpp, parakeet, granite, voxtral, transcribe-cpp, whisper-api, deepfilternet, unise", defaultConfig.backend)
-  .action(async (name: string) => {
+  .argument("[backend]", "Backend, enhancer or dependency to set up: whisper-local, faster-whisper, whisper-cpp, parakeet, granite, voxtral, transcribe-cpp, whisper-api, deepfilternet, unise, ffmpeg", "whisper-local")
+  .option("--json", "Print what is missing and the install options on this machine, then exit")
+  .option("--install <choice>", "Run one install option from the plan without prompts")
+  .addHelpText("after", `
+Examples:
+  $ media-transcriber setup whisper-local                Guided local setup
+  $ media-transcriber setup transcribe-cpp --json        Install options as JSON
+  $ media-transcriber setup ffmpeg --install apt --json  Run one installer without prompts
+`)
+  .action(async (name: string, opts: { json?: boolean; install?: string }) => {
     registerBuiltinBackends();
     registerBuiltinEnhancers();
 
-    const enhancerName = name.trim().toLowerCase();
-    const enhancer = getEnhancer(enhancerName);
-    if (enhancer) {
-      process.exit(await runEnhancerSetup(enhancer));
+    let plan: SetupPlan;
+    try {
+      plan = await buildSetupPlan(name);
+    } catch (err) {
+      if (err instanceof UnknownSetupTargetError) {
+        console.error(pc.red(`Unknown backend or enhancer '${name}'.`));
+        console.error(pc.gray(`Backends:   ${listBackends().join(", ")}`));
+        console.error(pc.gray(`Enhancers:  ${listEnhancers().join(", ")}`));
+        process.exit(ExitCode.CONFIG_ERROR);
+      }
+      throw err;
     }
 
-    const backend = getBackend(name);
-    if (!backend) {
-      console.error(pc.red(`Unknown backend or enhancer '${name}'.`));
-      console.error(pc.gray(`Backends:   ${listBackends().join(", ")}`));
-      console.error(pc.gray(`Enhancers:  ${listEnhancers().join(", ")}`));
-      process.exit(ExitCode.CONFIG_ERROR);
+    const jsonMode = opts.json === true;
+
+    if (jsonMode && opts.install === undefined) {
+      console.log(JSON.stringify(planToJson(plan)));
+      process.exit(plan.ready ? ExitCode.SUCCESS : ExitCode.MISSING_DEPENDENCY);
     }
 
-    console.log(pc.bold(`\nMedia Transcriber Setup: ${backend.displayName}\n`));
-
-    await setupFfmpeg();
-
-    if (backend.name === "whisper-local") {
-      await setupLocalWhisper();
-    } else if (backend.name === "faster-whisper") {
-      await setupFasterWhisper();
-    } else if (backend.name === "whisper-cpp") {
-      await setupWhisperCpp();
-    } else if (backend.name === "parakeet") {
-      await setupParakeet();
-    } else if (backend.name === "granite") {
-      await setupSpeechLm("granite");
-    } else if (backend.name === "voxtral") {
-      await setupSpeechLm("voxtral");
-    } else if (backend.name === "transcribe-cpp") {
-      await setupTranscribeCpp(backend);
-    } else if (backend.name === "whisper-api") {
-      await setupApiBackend(backend);
-    } else {
-      console.log(pc.yellow(`No guided setup flow is defined for '${backend.name}'.`));
+    if (opts.install !== undefined) {
+      await runInstallFromPlan(name, plan, opts.install, jsonMode);
     }
 
-    const ready = await printFinalReadiness(backend);
-    if (ready) {
-      await maybeRunSmokeTest(backend);
+    if (plan.target.kind === "dependency") {
+      // `setup ffmpeg`: only the ffmpeg part and its readiness block.
+      console.log(pc.bold(`\nMedia Transcriber Setup: ${plan.target.displayName}\n`));
+      await presentFfmpegPart(plan);
+      const ready = await printFfmpegReadiness();
+      process.exit(ready ? ExitCode.SUCCESS : ExitCode.MISSING_DEPENDENCY);
+    }
+
+    const enhancer = plan.target.kind === "enhancer" ? getEnhancer(plan.target.name) : undefined;
+    const backend = plan.target.kind === "backend" ? getBackend(plan.target.name) : undefined;
+
+    if (!jsonMode) {
+      console.log(pc.bold(`\nMedia Transcriber Setup: ${plan.target.displayName}${plan.target.experimental ? pc.yellow(" (experimental)") : ""}\n`));
+      await presentFfmpegPart(plan);
+      await presentToolPart(plan, enhancer, backend);
+    }
+
+    const ready = await printReadiness(enhancer, backend);
+    if (ready && !jsonMode) {
+      if (enhancer) await maybeRunEnhancerSmokeTest(enhancer);
+      else if (backend) await maybeRunSmokeTest(backend);
     }
 
     process.exit(ready ? ExitCode.SUCCESS : ExitCode.MISSING_DEPENDENCY);
   });
 
-async function runEnhancerSetup(enhancer: AudioEnhancer): Promise<number> {
-  console.log(pc.bold(`\nMedia Transcriber Setup: ${enhancer.displayName}${enhancer.experimental ? pc.yellow(" (experimental)") : ""}\n`));
+async function runInstallFromPlan(name: string, plan: SetupPlan, choiceId: string, jsonMode: boolean): Promise<void> {
+  const option = [...plan.ffmpeg.options, ...plan.tool.options].find(candidate => candidate.id === choiceId);
+  const fail = (message: string): never => {
+    if (jsonMode) {
+      console.log(JSON.stringify({ install: { ok: false, message }, plan: planToJson(plan) }));
+    } else {
+      console.error(pc.red(message));
+    }
+    process.exit(ExitCode.GENERAL_ERROR);
+  };
 
-  await setupFfmpeg();
-
-  if (enhancer.name === "deepfilternet") {
-    await setupDeepFilterNet();
-  } else if (enhancer.name === "unise") {
-    console.log("UniSE is a remote service: nothing to install locally.");
-    console.log(pc.gray("It requires network access and per-run consent (--allow-upload)."));
+  if (!option) {
+    fail(`No install option '${choiceId}' is available for ${plan.target.name} on this machine.`);
+  }
+  if (option!.command === "sudo") {
+    fail(`'${option!.display}' needs a terminal for a password prompt. Run it yourself, then check again.`);
   }
 
+  let ok = true;
+  let installMessage: string | undefined;
+
+  if (jsonMode) {
+    process.stderr.write(`${JSON.stringify({ event: "install_start", command: option!.display })}\n`);
+    const result = await runSetupInstall(name, choiceId, (line) => {
+      process.stderr.write(`${JSON.stringify({ event: "install_output", line })}\n`);
+    });
+    ok = result.ok;
+    installMessage = result.message;
+    process.stderr.write(`${JSON.stringify({ event: "install_done", ok, ...(installMessage ? { message: installMessage } : {}) })}\n`);
+  } else {
+    await runInstall(option!);
+  }
+
+  if (jsonMode) {
+    const fresh = await buildSetupPlan(name);
+    console.log(JSON.stringify({
+      install: { ok, ...(installMessage ? { message: installMessage } : {}) },
+      plan: planToJson(fresh),
+    }));
+    process.exit(ok ? (fresh.ready ? ExitCode.SUCCESS : ExitCode.MISSING_DEPENDENCY) : ExitCode.GENERAL_ERROR);
+  }
+
+  const ready = await printReadiness(
+    plan.target.kind === "enhancer" ? getEnhancer(plan.target.name) : undefined,
+    plan.target.kind === "backend" ? getBackend(plan.target.name) : undefined,
+  );
+  process.exit(ok ? (ready ? ExitCode.SUCCESS : ExitCode.MISSING_DEPENDENCY) : ExitCode.GENERAL_ERROR);
+}
+
+async function presentFfmpegPart(plan: SetupPlan): Promise<void> {
+  if (plan.ffmpeg.ready) {
+    console.log(`${pc.green("✓")} FFmpeg and ffprobe are available`);
+    return;
+  }
+
+  console.log(pc.yellow("FFmpeg or ffprobe is missing."));
+  const selected = await chooseInstallOption(
+    "Choose an FFmpeg install method",
+    plan.ffmpeg.options,
+    plan.ffmpeg.manualCommands,
+  );
+  if (selected) {
+    await runInstall(selected);
+  }
+}
+
+async function presentToolPart(plan: SetupPlan, enhancer: AudioEnhancer | undefined, backend: TranscriptionBackend | undefined): Promise<void> {
+  const part = plan.tool;
+  const status = part.status;
+  const suffix = (inner: string | undefined, prefix: string): string =>
+    inner ? pc.gray(` ${prefix}${inner}`) : "";
+
+  if (enhancer) {
+    if (enhancer.name === "unise") {
+      for (const line of part.info ?? []) console.log(pc.gray(line));
+      return;
+    }
+    if (enhancer.name === "basic") return;
+
+    if (part.ready) {
+      console.log(`${pc.green("✓")} DeepFilterNet is available${suffix(status.command, "(")}`);
+      return;
+    }
+    if (status.error?.includes("torchaudio")) {
+      console.log(pc.red(status.error));
+    } else {
+      console.log(pc.yellow("No usable DeepFilterNet installation was found."));
+    }
+    const selected = await chooseInstallOption("Choose a DeepFilterNet install path", part.options, part.manualCommands);
+    if (selected) {
+      await runInstall(selected);
+      console.log(pc.gray(PATH_NOTE));
+    }
+    return;
+  }
+
+  switch (backend!.name) {
+    case "whisper-local": {
+      if (part.ready) {
+        console.log(`${pc.green("✓")} Local Whisper is available${suffix(status.command, "(")}`);
+        return;
+      }
+      console.log(pc.yellow("No usable local Whisper installation was found."));
+      const selected = await chooseInstallOption("Choose a local Whisper install path", part.options, part.manualCommands);
+      if (selected) {
+        await runInstall(selected);
+        console.log(pc.gray(PATH_NOTE));
+      }
+      return;
+    }
+    case "faster-whisper": {
+      if (part.ready) {
+        console.log(`${pc.green("✓")} faster-whisper is available${suffix(status.version, "(")}${suffix(status.command, "via ")}`);
+        console.log(pc.gray("Whisper turbo weights (~1.6 GB) download automatically on the first transcription."));
+        return;
+      }
+      console.log(pc.yellow("No usable faster-whisper installation was found."));
+      const selected = await chooseInstallOption("Choose a Faster-Whisper runtime path", part.options, part.manualCommands);
+      if (selected) {
+        await runInstall(selected);
+        console.log(pc.gray("Whisper turbo weights (~1.6 GB) download automatically on the first transcription."));
+      }
+      return;
+    }
+    case "whisper-cpp": {
+      if (part.ready) {
+        console.log(`${pc.green("✓")} whisper.cpp CLI is available${suffix(status.command, "(")}`);
+        console.log(pc.gray("ggml weights download automatically on the first transcription (~574 MB for turbo)."));
+        return;
+      }
+      console.log(pc.yellow("No whisper.cpp CLI was found."));
+      printManualCommands(part.manualCommands);
+      return;
+    }
+    case "parakeet": {
+      if (part.ready) {
+        console.log(`${pc.green("✓")} NVIDIA NeMo is available${suffix(status.version, "(")}${suffix(status.command, "via ")}`);
+        console.log(pc.gray("Model weights (~1.2 GB) download automatically on the first transcription."));
+        return;
+      }
+      console.log(pc.yellow("No usable NVIDIA NeMo installation was found."));
+      const selected = await chooseInstallOption("Choose a Parakeet runtime path", part.options, part.manualCommands);
+      if (selected) {
+        await runInstall(selected);
+        console.log(pc.gray("Model weights (~1.2 GB) download automatically on the first transcription."));
+      }
+      return;
+    }
+    case "granite":
+    case "voxtral": {
+      const setup = SPEECH_LM_SETUPS[backend!.name as "granite" | "voxtral"];
+      if (part.ready) {
+        console.log(`${pc.green("✓")} ${setup.display} runtime is available${suffix(status.version, "(")}${suffix(status.command, "via ")}`);
+        console.log(pc.gray(setup.modelNote));
+        return;
+      }
+      console.log(pc.yellow(`No usable ${setup.display} runtime was found.`));
+      const selected = await chooseInstallOption(`Choose a ${setup.display} runtime path`, part.options, part.manualCommands);
+      if (selected) {
+        await runInstall(selected);
+        console.log(pc.gray(setup.modelNote));
+      }
+      return;
+    }
+    case "transcribe-cpp": {
+      if (part.ready) {
+        console.log(`${pc.green("✓")} transcribe.cpp runtime is available${suffix(status.version, "(")}${suffix(status.command, "via ")}`);
+      } else {
+        console.log(pc.yellow("No usable transcribe.cpp runtime was found."));
+        const selected = await chooseInstallOption("Choose a transcribe.cpp runtime path", part.options, part.manualCommands);
+        if (selected) {
+          await runInstall(selected);
+          console.log(pc.gray(PATH_NOTE));
+        }
+      }
+
+      // Where each model would come from on this machine, before anything is fetched.
+      for (const model of plan.models ?? []) {
+        const text = describeModelResolution(model);
+        console.log(`  ${model.model.id}: ${model.status === "error" ? pc.red(text) : pc.gray(text)}`);
+      }
+      return;
+    }
+    case "whisper-api": {
+      if (part.ready) {
+        console.log(`${pc.green("✓")} OPENAI_API_KEY is visible to this process`);
+        return;
+      }
+      console.log(pc.yellow("OpenAI API key is not configured."));
+      for (const line of part.info ?? []) console.log(pc.gray(line));
+      return;
+    }
+    default:
+      console.log(pc.yellow(`No guided setup flow is defined for '${backend!.name}'.`));
+  }
+}
+
+async function printReadiness(enhancer: AudioEnhancer | undefined, backend: TranscriptionBackend | undefined): Promise<boolean> {
+  if (enhancer) return printEnhancerReadiness(enhancer);
+  if (backend) return printFinalReadiness(backend);
+  return printFfmpegReadiness();
+}
+
+async function printFfmpegReadiness(): Promise<boolean> {
+  const status = await checkFfmpeg();
+  const ready = status.ffmpeg.available && status.ffprobe.available;
+  console.log("");
+  if (ready) {
+    console.log(pc.green("FFmpeg and ffprobe are ready."));
+  } else {
+    console.log(pc.red("FFmpeg or ffprobe is still missing."));
+  }
+  console.log("");
+  return ready;
+}
+
+async function printEnhancerReadiness(enhancer: AudioEnhancer): Promise<boolean> {
   enhancer.init(configSchema.parse({}));
   const status = await enhancer.checkAvailability();
   const ready = status.available;
@@ -126,7 +322,6 @@ async function runEnhancerSetup(enhancer: AudioEnhancer): Promise<number> {
   console.log("");
   if (ready) {
     console.log(pc.green(`Ready to enhance with '${enhancer.name}'${status.command ? pc.gray(` (${status.command})`) : ""}.`));
-    await maybeRunEnhancerSmokeTest(enhancer);
   } else {
     console.log(pc.red(`Not ready: enhancer '${enhancer.displayName}' is not available.`));
     if (status.error) console.log(pc.red(`  ${status.error}`));
@@ -135,33 +330,9 @@ async function runEnhancerSetup(enhancer: AudioEnhancer): Promise<number> {
   }
   console.log("");
 
-  return ready ? ExitCode.SUCCESS : ExitCode.MISSING_DEPENDENCY;
+  return ready;
 }
 
-async function setupDeepFilterNet(): Promise<void> {
-  const status = await discoverDeepFilterNet();
-  if (status.available) {
-    console.log(`${pc.green("✓")} DeepFilterNet is available${status.command ? pc.gray(` (${status.command})`) : ""}`);
-    return;
-  }
-
-  if (status.error?.includes("torchaudio")) {
-    console.log(pc.red(status.error));
-  } else {
-    console.log(pc.yellow("No usable DeepFilterNet installation was found."));
-  }
-
-  const options = await availableInstallOptions(await dfnInstallOptions());
-  const selected = await chooseInstallOption(
-    "Choose a DeepFilterNet install path",
-    options,
-    dfnManualCommands(),
-  );
-  if (selected) {
-    await runInstall(selected);
-    console.log(pc.gray("If your installer changed PATH, restart the terminal before retrying if discovery still fails."));
-  }
-}
 async function maybeRunEnhancerSmokeTest(enhancer: AudioEnhancer): Promise<void> {
   if (enhancer.requiresUpload) {
     // The smoke test runs denoise without upload consent; remote engines
@@ -203,366 +374,6 @@ async function maybeRunEnhancerSmokeTest(enhancer: AudioEnhancer): Promise<void>
     console.log(pc.red(`Smoke test failed: ${message}`));
   } finally {
     await rm(workDir, { recursive: true, force: true });
-  }
-}
-
-async function setupFfmpeg(): Promise<void> {
-  const status = await checkFfmpeg();
-  if (status.ffmpeg.available && status.ffprobe.available) {
-    console.log(`${pc.green("✓")} FFmpeg and ffprobe are available`);
-    return;
-  }
-
-  console.log(pc.yellow("FFmpeg or ffprobe is missing."));
-  const options = await availableInstallOptions(ffmpegInstallOptions());
-  const selected = await chooseInstallOption(
-    "Choose an FFmpeg install method",
-    options,
-    ffmpegManualCommands(),
-  );
-  if (selected) {
-    await runInstall(selected);
-  }
-}
-
-async function setupLocalWhisper(): Promise<void> {
-  const status = await discoverLocalWhisper();
-  if (status.available) {
-    console.log(`${pc.green("✓")} Local Whisper is available${status.command ? pc.gray(` (${status.command})`) : ""}`);
-    return;
-  }
-
-  console.log(pc.yellow("No usable local Whisper installation was found."));
-  const options = await availableInstallOptions(await whisperInstallOptions());
-  const selected = await chooseInstallOption(
-    "Choose a local Whisper install path",
-    options,
-    whisperManualCommands(),
-  );
-  if (selected) {
-    await runInstall(selected);
-    console.log(pc.gray("If your installer changed PATH, restart the terminal before retrying if discovery still fails."));
-  }
-}
-
-async function setupParakeet(): Promise<void> {
-  const status = await discoverParakeet();
-  if (status.available) {
-    console.log(`${pc.green("✓")} NVIDIA NeMo is available${status.version ? pc.gray(` (${status.version})`) : ""}${status.command ? pc.gray(` via ${status.command}`) : ""}`);
-    console.log(pc.gray("Model weights (~1.2 GB) download automatically on the first transcription."));
-    return;
-  }
-
-  console.log(pc.yellow("No usable NVIDIA NeMo installation was found."));
-  const options = await availableInstallOptions(await parakeetInstallOptions());
-  const selected = await chooseInstallOption(
-    "Choose a Parakeet runtime path",
-    options,
-    parakeetManualCommands(),
-  );
-  if (selected) {
-    await runInstall(selected);
-    console.log(pc.gray("Model weights (~1.2 GB) download automatically on the first transcription."));
-  }
-}
-
-async function parakeetInstallOptions(): Promise<InstallOption[]> {
-  const options: InstallOption[] = [
-    {
-      id: "uv-env",
-      label: "Use a uv-managed NeMo environment (recommended; no global install)",
-      command: "uv",
-      args: [
-        "run", "--no-project",
-        "--with", "nemo-toolkit[asr]",
-        "python", "-c", "import nemo.collections.asr",
-      ],
-      display: 'uv run --no-project --with "nemo-toolkit[asr]" python -c "import nemo.collections.asr"',
-      availabilityCommand: "uv",
-    },
-  ];
-
-  const python = await findPythonCommand();
-  if (python) {
-    options.push({
-      id: "pip",
-      label: "Install NVIDIA NeMo in the active Python (large download)",
-      command: python.command,
-      args: [...python.args, "-m", "pip", "install", "-U", "nemo-toolkit[asr]"],
-      display: `${python.display} -m pip install -U "nemo-toolkit[asr]"`,
-      availabilityCommand: python.command,
-      availabilityArgs: [...python.args, "--version"],
-    });
-  }
-
-  return options;
-}
-
-function parakeetManualCommands(): string[] {
-  return [
-    'uv run --no-project --with "nemo-toolkit[asr]" python -c "import nemo.collections.asr"',
-    'python -m pip install -U "nemo-toolkit[asr]"',
-    "# Requires ffmpeg on PATH (already checked above) and ~1.2 GB of model",
-    "# weights per model, downloaded automatically on first use.",
-  ];
-}
-
-async function setupFasterWhisper(): Promise<void> {
-  const status = await discoverFasterWhisper();
-  if (status.available) {
-    console.log(`${pc.green("✓")} faster-whisper is available${status.version ? pc.gray(` (${status.version})`) : ""}${status.command ? pc.gray(` via ${status.command}`) : ""}`);
-    console.log(pc.gray("Whisper turbo weights (~1.6 GB) download automatically on the first transcription."));
-    return;
-  }
-
-  console.log(pc.yellow("No usable faster-whisper installation was found."));
-  const options = await availableInstallOptions(await fasterWhisperInstallOptions());
-  const selected = await chooseInstallOption(
-    "Choose a Faster-Whisper runtime path",
-    options,
-    fasterWhisperManualCommands(),
-  );
-  if (selected) {
-    await runInstall(selected);
-    console.log(pc.gray("Whisper turbo weights (~1.6 GB) download automatically on the first transcription."));
-  }
-}
-
-async function fasterWhisperInstallOptions(): Promise<InstallOption[]> {
-  const options: InstallOption[] = [
-    {
-      id: "uv-env",
-      label: "Use a uv-managed faster-whisper environment (recommended; no global install)",
-      command: "uv",
-      args: [
-        "run", "--no-project",
-        "--with", "faster-whisper",
-        "python", "-c", "import faster_whisper",
-      ],
-      display: 'uv run --no-project --with faster-whisper python -c "import faster_whisper"',
-      availabilityCommand: "uv",
-    },
-  ];
-
-  const python = await findPythonCommand();
-  if (python) {
-    options.push({
-      id: "pip",
-      label: "Install faster-whisper in the active Python",
-      command: python.command,
-      args: [...python.args, "-m", "pip", "install", "-U", "faster-whisper"],
-      display: `${python.display} -m pip install -U faster-whisper`,
-      availabilityCommand: python.command,
-      availabilityArgs: [...python.args, "--version"],
-    });
-  }
-
-  return options;
-}
-
-function fasterWhisperManualCommands(): string[] {
-  return [
-    'uv run --no-project --with faster-whisper python -c "import faster_whisper"',
-    "python -m pip install -U faster-whisper",
-    "# Requires ffmpeg on PATH (already checked above). Whisper turbo weights",
-    "# (~1.6 GB) download automatically on first use.",
-  ];
-}
-
-async function setupWhisperCpp(): Promise<void> {
-  const status = await discoverWhisperCpp();
-  if (status.available) {
-    console.log(`${pc.green("✓")} whisper.cpp CLI is available${status.command ? pc.gray(` (${status.command})`) : ""}`);
-    console.log(pc.gray("ggml weights download automatically on the first transcription (~574 MB for turbo)."));
-    return;
-  }
-
-  console.log(pc.yellow("No whisper.cpp CLI was found."));
-  printManualCommands(whisperCppManualCommands());
-}
-
-function whisperCppManualCommands(): string[] {
-  return [
-    "brew install whisper-cpp                    # macOS",
-    "conda install -c conda-forge whispercpp     # conda",
-    "# Build from source: https://github.com/ggml-org/whisper.cpp",
-    `export ${WHISPERCPP_COMMAND_ENV}="/path/to/whisper-cli"`,
-    "# ggml weights download automatically on first use (~574 MB for turbo).",
-  ];
-}
-
-async function setupTranscribeCpp(backend: TranscriptionBackend): Promise<void> {
-  const status = await discoverTranscribeCpp("auto");
-  if (status.available) {
-    console.log(`${pc.green("✓")} transcribe.cpp runtime is available${status.version ? pc.gray(` (${status.version})`) : ""}${status.command ? pc.gray(` via ${status.command}`) : ""}`);
-  } else {
-    console.log(pc.yellow("No usable transcribe.cpp runtime was found."));
-    const options = await availableInstallOptions(await transcribeCppInstallOptions());
-    const selected = await chooseInstallOption(
-      "Choose a transcribe.cpp runtime path",
-      options,
-      transcribeCppManualCommands(),
-    );
-    if (selected) {
-      await runInstall(selected);
-      console.log(pc.gray("If your installer changed PATH, restart the terminal before retrying if discovery still fails."));
-    }
-  }
-
-  // Where each model would come from on this machine, before anything is fetched.
-  for (const model of (await backend.checkModels?.()) ?? []) {
-    const text = describeModelResolution(model);
-    console.log(`  ${model.model.id}: ${model.status === "error" ? pc.red(text) : pc.gray(text)}`);
-  }
-}
-
-async function transcribeCppInstallOptions(): Promise<InstallOption[]> {
-  const packages = transcribeCppPackages(false);
-  const uvArgs = ["run", "--no-project", ...packages.flatMap((pkg) => ["--with", pkg])];
-  const options: InstallOption[] = [
-    {
-      id: "uv-env",
-      label: "Use a uv-managed environment (recommended; no global install)",
-      command: "uv",
-      args: [...uvArgs, "python", "-c", "import transcribe_cpp"],
-      display: `uv ${uvArgs.join(" ")} python -c "import transcribe_cpp"`,
-      availabilityCommand: "uv",
-    },
-  ];
-
-  const python = await findPythonCommand();
-  if (python) {
-    options.push({
-      id: "pip",
-      label: "Install transcribe-cpp in the active Python",
-      command: python.command,
-      args: [...python.args, "-m", "pip", "install", `transcribe-cpp==${TRANSCRIBE_CPP_VERSION}`, "numpy"],
-      display: `${python.display} -m pip install "transcribe-cpp==${TRANSCRIBE_CPP_VERSION}" numpy`,
-      availabilityCommand: python.command,
-      availabilityArgs: [...python.args, "--version"],
-    });
-  }
-
-  return options;
-}
-
-function transcribeCppManualCommands(): string[] {
-  const packages = transcribeCppPackages(false);
-  return [
-    `uv ${["run", "--no-project", ...packages.flatMap((pkg) => ["--with", pkg])].join(" ")} python -c "import transcribe_cpp"`,
-    `python -m pip install "transcribe-cpp==${TRANSCRIBE_CPP_VERSION}" numpy`,
-    "# uv is recommended: on NVIDIA GPUs the uv environment also gets the CUDA build.",
-    "# Model files (GGUF) are reused from other apps when present; otherwise they",
-    "# download on first use (~2.2 GB for Cohere Transcribe 2.0 Q8_0).",
-  ];
-}
-
-interface SpeechLmSetup {
-  display: string;
-  probeImport: string;
-  uvPackages: string[];
-  modelNote: string;
-}
-
-const SPEECH_LM_SETUPS: Record<"granite" | "voxtral", SpeechLmSetup> = {
-  granite: {
-    display: "IBM Granite Speech",
-    probeImport: "import transformers, torchaudio",
-    uvPackages: [...GRANITE_UV_PACKAGES],
-    modelNote: "Granite Speech weights (~4 GB) download automatically on the first transcription.",
-  },
-  voxtral: {
-    display: "Mistral Voxtral",
-    probeImport: "import transformers, mistral_common",
-    uvPackages: [...VOXTRAL_UV_PACKAGES],
-    modelNote: "Voxtral weights (~7 GB) download automatically on the first transcription.",
-  },
-};
-
-async function setupSpeechLm(name: "granite" | "voxtral"): Promise<void> {
-  const setup = SPEECH_LM_SETUPS[name];
-  const status = name === "granite" ? await discoverGranite() : await discoverVoxtral();
-  if (status.available) {
-    console.log(`${pc.green("✓")} ${setup.display} runtime is available${status.version ? pc.gray(` (${status.version})`) : ""}${status.command ? pc.gray(` via ${status.command}`) : ""}`);
-    console.log(pc.gray(setup.modelNote));
-    return;
-  }
-
-  console.log(pc.yellow(`No usable ${setup.display} runtime was found.`));
-  const options = await availableInstallOptions(await speechLmInstallOptions(setup));
-  const selected = await chooseInstallOption(
-    `Choose a ${setup.display} runtime path`,
-    options,
-    speechLmManualCommands(setup),
-  );
-  if (selected) {
-    await runInstall(selected);
-    console.log(pc.gray(setup.modelNote));
-  }
-}
-
-async function speechLmInstallOptions(setup: SpeechLmSetup): Promise<InstallOption[]> {
-  const uvArgs = setup.uvPackages.flatMap((pkg) => ["--with", pkg]);
-  const options: InstallOption[] = [
-    {
-      id: "uv-env",
-      label: "Use a uv-managed environment (recommended; no global install)",
-      command: "uv",
-      args: [
-        "run", "--no-project",
-        ...uvArgs,
-        "python", "-c", setup.probeImport,
-      ],
-      display: `uv run --no-project ${setup.uvPackages.map((pkg) => `--with "${pkg}"`).join(" ")} python -c "${setup.probeImport}"`,
-      availabilityCommand: "uv",
-    },
-  ];
-
-  const python = await findPythonCommand();
-  if (python) {
-    options.push({
-      id: "pip",
-      label: "Install into the active Python (large download)",
-      command: python.command,
-      args: [...python.args, "-m", "pip", "install", "-U", ...setup.uvPackages],
-      display: `${python.display} -m pip install -U ${setup.uvPackages.map((pkg) => `"${pkg}"`).join(" ")}`,
-      availabilityCommand: python.command,
-      availabilityArgs: [...python.args, "--version"],
-    });
-  }
-
-  return options;
-}
-
-function speechLmManualCommands(setup: SpeechLmSetup): string[] {
-  return [
-    `uv run --no-project ${setup.uvPackages.map((pkg) => `--with "${pkg}"`).join(" ")} python -c "${setup.probeImport}"`,
-    `python -m pip install -U ${setup.uvPackages.map((pkg) => `"${pkg}"`).join(" ")}`,
-    "# Requires ffmpeg on PATH (already checked above).",
-    `# ${setup.modelNote}`,
-  ];
-}
-
-async function setupApiBackend(backend: TranscriptionBackend): Promise<void> {
-  const config = configSchema.parse({
-    backend: backend.name,
-    whisperModel: backend.defaultModel,
-  });
-  backend.init(config);
-  const status = await backend.checkAvailability();
-  if (status.available) {
-    console.log(`${pc.green("✓")} OPENAI_API_KEY is visible to this process`);
-    return;
-  }
-
-  console.log(pc.yellow("OpenAI API key is not configured."));
-  console.log(pc.gray("Use one of these approaches; setup will not store your key:"));
-  if (process.platform === "win32") {
-    console.log(pc.gray("  PowerShell session: $env:OPENAI_API_KEY=\"sk-...\""));
-    console.log(pc.gray("  User env var:      [Environment]::SetEnvironmentVariable(\"OPENAI_API_KEY\", \"sk-...\", \"User\")"));
-  } else {
-    console.log(pc.gray("  Current shell: export OPENAI_API_KEY=\"sk-...\""));
-    console.log(pc.gray("  One run:       media-transcriber transcribe input.mp3 -b whisper-api --api-key sk-..."));
   }
 }
 
@@ -733,183 +544,6 @@ async function runInstall(option: InstallOption): Promise<void> {
     console.log(pc.red(`Install succeeded, but the follow-up failed: ${message}`));
     console.log(pc.yellow(`Rerun: ${option.followUp.display}`));
   }
-}
-
-async function availableInstallOptions(options: InstallOption[]): Promise<InstallOption[]> {
-  const statuses = await Promise.all(
-    options.map((option) => checkCommand(option.availabilityCommand, option.availabilityArgs ?? ["--version"])),
-  );
-  return options.filter((_, index) => statuses[index]!.available);
-}
-
-function ffmpegInstallOptions(): InstallOption[] {
-  if (process.platform === "win32") {
-    return [
-      {
-        id: "winget",
-        label: "Install FFmpeg with winget",
-        command: "winget",
-        args: ["install", "--id", "Gyan.FFmpeg", "-e"],
-        display: "winget install --id Gyan.FFmpeg -e",
-        availabilityCommand: "winget",
-      },
-      {
-        id: "scoop",
-        label: "Install FFmpeg with Scoop",
-        command: "scoop",
-        args: ["install", "ffmpeg"],
-        display: "scoop install ffmpeg",
-        availabilityCommand: "scoop",
-      },
-    ];
-  }
-
-  if (process.platform === "darwin") {
-    return [{
-      id: "brew",
-      label: "Install FFmpeg with Homebrew",
-      command: "brew",
-      args: ["install", "ffmpeg"],
-      display: "brew install ffmpeg",
-      availabilityCommand: "brew",
-    }];
-  }
-
-  return [
-    {
-      id: "apt",
-      label: "Install FFmpeg with apt",
-      command: "sudo",
-      args: ["apt", "install", "-y", "ffmpeg"],
-      display: "sudo apt install -y ffmpeg",
-      availabilityCommand: "apt",
-    },
-    {
-      id: "dnf",
-      label: "Install FFmpeg with dnf",
-      command: "sudo",
-      args: ["dnf", "install", "-y", "ffmpeg"],
-      display: "sudo dnf install -y ffmpeg",
-      availabilityCommand: "dnf",
-    },
-    {
-      id: "pacman",
-      label: "Install FFmpeg with pacman",
-      command: "sudo",
-      args: ["pacman", "-S", "--noconfirm", "ffmpeg"],
-      display: "sudo pacman -S --noconfirm ffmpeg",
-      availabilityCommand: "pacman",
-    },
-  ];
-}
-
-async function dfnInstallOptions(): Promise<InstallOption[]> {
-  const options: InstallOption[] = [
-    {
-      id: "uv-tool",
-      label: "Install deepfilternet with uv tool (recommended)",
-      command: "uv",
-      args: ["tool", "install", "deepfilternet", "--with", "torch", "--with", "torchaudio<2.9"],
-      display: 'uv tool install deepfilternet --with torch --with "torchaudio<2.9"',
-      availabilityCommand: "uv",
-    },
-    {
-      id: "pipx",
-      label: "Install deepfilternet with pipx",
-      command: "pipx",
-      args: ["install", "deepfilternet"],
-      display: "pipx install deepfilternet && pipx inject deepfilternet torch \"torchaudio<2.9\"",
-      availabilityCommand: "pipx",
-      followUp: {
-        id: "pipx-inject",
-        label: "Inject torch and torchaudio into the pipx environment",
-        command: "pipx",
-        args: ["inject", "deepfilternet", "torch", "torchaudio<2.9"],
-        display: "pipx inject deepfilternet torch \"torchaudio<2.9\"",
-        availabilityCommand: "pipx",
-      },
-    },
-  ];
-
-  const python = await findPythonCommand();
-  if (python) {
-    options.push({
-      id: "pip",
-      label: "Install deepfilternet in active Python",
-      command: python.command,
-      args: [...python.args, "-m", "pip", "install", "-U", "deepfilternet", "torch", "torchaudio<2.9"],
-      display: `${python.display} -m pip install -U deepfilternet torch "torchaudio<2.9"`,
-      availabilityCommand: python.command,
-      availabilityArgs: [...python.args, "--version"],
-    });
-  }
-
-  return options;
-}
-
-function dfnManualCommands(): string[] {
-  return [
-    'uv tool install deepfilternet --with torch --with "torchaudio<2.9"',
-    'pipx install deepfilternet && pipx inject deepfilternet torch "torchaudio<2.9"',
-    'python -m pip install -U deepfilternet torch "torchaudio<2.9"',
-    "# No-Python alternative: download the precompiled Rust binary from",
-    "# https://github.com/Rikorose/DeepFilterNet/releases (embeds DeepFilterNet2,",
-    "# no --dfn-atten support) and put it on your PATH as 'deep-filter'",
-  ];
-}
-
-async function whisperInstallOptions(): Promise<InstallOption[]> {
-  const options: InstallOption[] = [
-    {
-      id: "uv-tool",
-      label: "Install openai-whisper with uv tool",
-      command: "uv",
-      args: ["tool", "install", "openai-whisper"],
-      display: "uv tool install openai-whisper",
-      availabilityCommand: "uv",
-    },
-    {
-      id: "pipx",
-      label: "Install openai-whisper with pipx",
-      command: "pipx",
-      args: ["install", "openai-whisper"],
-      display: "pipx install openai-whisper",
-      availabilityCommand: "pipx",
-    },
-  ];
-
-  const python = await findPythonCommand();
-  if (python) {
-    options.push({
-      id: "pip",
-      label: "Install openai-whisper in active Python",
-      command: python.command,
-      args: [...python.args, "-m", "pip", "install", "-U", "openai-whisper"],
-      display: `${python.display} -m pip install -U openai-whisper`,
-      availabilityCommand: python.command,
-      availabilityArgs: [...python.args, "--version"],
-    });
-  }
-
-  return options;
-}
-
-function ffmpegManualCommands(): string[] {
-  if (process.platform === "win32") {
-    return ["winget install --id Gyan.FFmpeg -e", "scoop install ffmpeg"];
-  }
-  if (process.platform === "darwin") {
-    return ["brew install ffmpeg"];
-  }
-  return ["sudo apt install ffmpeg", "sudo dnf install ffmpeg", "sudo pacman -S ffmpeg"];
-}
-
-function whisperManualCommands(): string[] {
-  return [
-    "uv tool install openai-whisper",
-    "pipx install openai-whisper",
-    "python -m pip install -U openai-whisper",
-  ];
 }
 
 function printManualCommands(commands: string[]): void {

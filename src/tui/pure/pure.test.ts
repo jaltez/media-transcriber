@@ -4,18 +4,25 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fuzzyFilter, fuzzyScore } from "./fuzzy.js";
 import { parsePastedPaths, splitPathTokens } from "./paste-paths.js";
+import { DEFAULT_SETTINGS } from "../../config/settings.js";
 import {
   buildDoctorArgs,
   buildEnhanceArgs,
   buildTranscribeArgs,
-  DEFAULT_ENHANCE_FORM,
-  DEFAULT_TRANSCRIBE_FORM,
+  enhanceFormFromSettings,
   enhancementReportPath,
   describeProgressEvent,
+  formatElapsed,
+  meter,
   parseProgressLine,
   parseRunOutcome,
-  renderDoctorReport,
+  settingsFromForms,
+  stepLine,
+  transcribeFormFromSettings,
+  truncateEnd,
+  truncateStart,
 } from "./args.js";
+import { parseDoctorReport } from "./reports.js";
 import {
   formatBytes,
   listDirectory,
@@ -92,10 +99,9 @@ describe("buildTranscribeArgs", () => {
   it("maps every form field to the corresponding CLI flag", () => {
     const args = buildTranscribeArgs(
       {
-        ...DEFAULT_TRANSCRIBE_FORM,
+        ...transcribeFormFromSettings(DEFAULT_SETTINGS),
         backend: "whisper-api",
         model: "whisper-1",
-        modelPath: "/models/whisper-1.gguf",
         style: "verbatim",
         preset: "fast",
         formats: "srt",
@@ -103,7 +109,7 @@ describe("buildTranscribeArgs", () => {
         allowUpload: true,
         enhancer: "deepfilternet",
         enhanceProfile: "master",
-        splitThreshold: "600",
+        language: "es",
       },
       "/in/a.wav",
     );
@@ -111,20 +117,19 @@ describe("buildTranscribeArgs", () => {
       "transcribe", "/in/a.wav", "--json",
       "-b", "whisper-api",
       "-m", "whisper-1",
-      "--model-path", "/models/whisper-1.gguf",
       "--style", "verbatim",
       "--preset", "fast",
       "-f", "srt",
       "/out",
       "--enhance", "deepfilternet",
       "--enhance-profile", "master",
-      "--split-threshold", "600",
+      "--language", "es",
       "--allow-upload",
     ]);
   });
 
   it("omits empty fields entirely", () => {
-    const args = buildTranscribeArgs(DEFAULT_TRANSCRIBE_FORM, "/in/a.wav");
+    const args = buildTranscribeArgs(transcribeFormFromSettings(DEFAULT_SETTINGS), "/in/a.wav");
     expect(args).toEqual(["transcribe", "/in/a.wav", "--json", "-b", "whisper-local", "-f", "txt,srt"]);
   });
 });
@@ -132,7 +137,7 @@ describe("buildTranscribeArgs", () => {
 describe("buildEnhanceArgs / buildDoctorArgs", () => {
   it("builds enhance args with engine, profile, report, and output", () => {
     expect(buildEnhanceArgs(
-      { ...DEFAULT_ENHANCE_FORM, enhancer: "deepfilternet", profile: "asr", outputDir: "/o" },
+      { ...enhanceFormFromSettings(DEFAULT_SETTINGS), enhancer: "deepfilternet", profile: "asr", report: true, outputDir: "/o" },
       "/in/a.wav",
     )).toEqual(["enhance", "/in/a.wav", "--json", "--enhancer", "deepfilternet", "--enhance-profile", "asr", "--report", "/o"]);
   });
@@ -142,13 +147,79 @@ describe("buildEnhanceArgs / buildDoctorArgs", () => {
   });
 });
 
+describe("settings ↔ forms", () => {
+  it("copies saved settings into both run forms", () => {
+    const settings = structuredClone(DEFAULT_SETTINGS);
+    settings.transcribe.backend = "transcribe-cpp";
+    settings.transcribe.model = "cohere-transcribe-2.0";
+    settings.transcribe.language = "PT-br";
+    settings.transcribe.outputDir = "/out";
+    settings.transcribe.device = "cuda";
+    settings.transcribe.enhancer = "deepfilternet";
+    settings.enhance.engine = "basic";
+    settings.enhance.report = true;
+    settings.enhanceOptions.declick = true;
+    settings.enhanceOptions.dfnAtten = 12;
+
+    const transcribe = transcribeFormFromSettings(settings);
+    expect(transcribe.backend).toBe("transcribe-cpp");
+    expect(transcribe.model).toBe("cohere-transcribe-2.0");
+    expect(transcribe.language).toBe("PT-br");
+    expect(transcribe.device).toBe("cuda");
+    expect(transcribe.enhancer).toBe("deepfilternet");
+    expect(transcribe.declick).toBe(true);
+    expect(transcribe.dfnAtten).toBe("12");
+    expect(transcribe.allowUpload).toBe(false);
+
+    const enhance = enhanceFormFromSettings(settings);
+    expect(enhance.enhancer).toBe("basic");
+    expect(enhance.report).toBe(true);
+    expect(enhance.dfnAtten).toBe("12");
+  });
+
+  it("writes the forms back into settings", () => {
+    const transcribe = transcribeFormFromSettings(DEFAULT_SETTINGS);
+    transcribe.backend = "parakeet";
+    transcribe.formats = "srt";
+    transcribe.enhancer = "unise";
+    transcribe.declick = true;
+    transcribe.humNotch = false;
+    const enhance = enhanceFormFromSettings(DEFAULT_SETTINGS);
+    enhance.dfnAtten = "20";
+    enhance.profile = "asr";
+
+    const next = settingsFromForms(DEFAULT_SETTINGS, transcribe, enhance);
+    expect(next.transcribe.backend).toBe("parakeet");
+    expect(next.transcribe.formats).toEqual(["srt"]);
+    expect(next.transcribe.enhancer).toBe("unise");
+    expect(next.enhanceOptions.declick).toBe(true);
+    expect(next.enhanceOptions.humNotch).toBe(false);
+    expect(next.enhanceOptions.dfnAtten).toBe(20);
+    expect(next.enhance.profile).toBe("asr");
+    expect(next.tui.theme).toBe(DEFAULT_SETTINGS.tui.theme);
+    expect(next.transcribe.splitThreshold).toBeUndefined();
+  });
+
+  it("round-trips through settingsFromForms without loss", () => {
+    const settings = structuredClone(DEFAULT_SETTINGS);
+    settings.transcribe.splitThreshold = 900;
+    settings.tui.lastFolder = "/somewhere";
+    const next = settingsFromForms(
+      settings,
+      transcribeFormFromSettings(settings),
+      enhanceFormFromSettings(settings),
+    );
+    expect(next).toEqual(settings);
+  });
+});
+
 describe("enhancement tuning flags", () => {
   it("emits none of the tuning flags at their CLI defaults", () => {
     const transcribe = buildTranscribeArgs(
-      { ...DEFAULT_TRANSCRIBE_FORM, enhancer: "deepfilternet" },
+      { ...transcribeFormFromSettings(DEFAULT_SETTINGS), enhancer: "deepfilternet" },
       "/in/a.wav",
     );
-    const enhance = buildEnhanceArgs({ ...DEFAULT_ENHANCE_FORM, enhancer: "deepfilternet" }, "/in/a.wav");
+    const enhance = buildEnhanceArgs({ ...enhanceFormFromSettings(DEFAULT_SETTINGS), enhancer: "deepfilternet" }, "/in/a.wav");
     for (const args of [transcribe, enhance]) {
       expect(args).not.toContain("--declick");
       expect(args).not.toContain("--no-hum-notch");
@@ -161,23 +232,23 @@ describe("enhancement tuning flags", () => {
   it("passes device and every tuning flag through to the child", () => {
     const tuning = { declick: true, humNotch: false, howlNotch: true, dfnAtten: "12" as const };
     const transcribe = buildTranscribeArgs(
-      { ...DEFAULT_TRANSCRIBE_FORM, ...tuning, device: "cuda", enhancer: "deepfilternet" },
+      { ...transcribeFormFromSettings(DEFAULT_SETTINGS), ...tuning, device: "cuda", enhancer: "deepfilternet" },
       "/in/a.wav",
     );
     expect(transcribe.join(" ")).toContain(
       "-d cuda --enhance deepfilternet --declick --no-hum-notch --howl-notch --dfn-atten 12",
     );
-    const enhance = buildEnhanceArgs({ ...DEFAULT_ENHANCE_FORM, ...tuning, enhancer: "deepfilternet" }, "/in/a.wav");
+    const enhance = buildEnhanceArgs({ ...enhanceFormFromSettings(DEFAULT_SETTINGS), ...tuning, enhancer: "deepfilternet" }, "/in/a.wav");
     expect(enhance.join(" ")).toContain("--declick --no-hum-notch --howl-notch --dfn-atten 12");
   });
 
   it("keeps --dfn-atten off engines that have no attenuation limit", () => {
-    const form = { ...DEFAULT_ENHANCE_FORM, ...{ declick: true, humNotch: false, howlNotch: true, dfnAtten: "12" as const } };
+    const form = { ...enhanceFormFromSettings(DEFAULT_SETTINGS), ...{ declick: true, humNotch: false, howlNotch: true, dfnAtten: "12" as const } };
     const basic = buildEnhanceArgs({ ...form, enhancer: "basic" }, "/in/a.wav");
     expect(basic).toContain("--declick");
     expect(basic).not.toContain("--dfn-atten");
     const transcribe = buildTranscribeArgs(
-      { ...DEFAULT_TRANSCRIBE_FORM, ...form, enhancer: "basic" },
+      { ...transcribeFormFromSettings(DEFAULT_SETTINGS), ...form, enhancer: "basic" },
       "/in/a.wav",
     );
     expect(transcribe).toContain("--declick");
@@ -188,15 +259,15 @@ describe("enhancement tuning flags", () => {
 describe("allow-upload consent", () => {
   it("is omitted unless explicitly consented", () => {
     expect(buildEnhanceArgs(
-      { ...DEFAULT_ENHANCE_FORM, enhancer: "unise", profile: "master", report: false },
+      { ...enhanceFormFromSettings(DEFAULT_SETTINGS), enhancer: "unise", profile: "master", report: false },
       "/in/a.wav",
     )).not.toContain("--allow-upload");
     expect(buildEnhanceArgs(
-      { ...DEFAULT_ENHANCE_FORM, enhancer: "unise", profile: "master", report: false, allowUpload: true },
+      { ...enhanceFormFromSettings(DEFAULT_SETTINGS), enhancer: "unise", profile: "master", report: false, allowUpload: true },
       "/in/a.wav",
     )).toContain("--allow-upload");
-    expect(buildTranscribeArgs({ ...DEFAULT_TRANSCRIBE_FORM, enhancer: "unise", allowUpload: true }, "/in/a.wav")).toContain("--allow-upload");
-    expect(buildTranscribeArgs({ ...DEFAULT_TRANSCRIBE_FORM, enhancer: "unise" }, "/in/a.wav")).not.toContain("--allow-upload");
+    expect(buildTranscribeArgs({ ...transcribeFormFromSettings(DEFAULT_SETTINGS), enhancer: "unise", allowUpload: true }, "/in/a.wav")).toContain("--allow-upload");
+    expect(buildTranscribeArgs({ ...transcribeFormFromSettings(DEFAULT_SETTINGS), enhancer: "unise" }, "/in/a.wav")).not.toContain("--allow-upload");
   });
 });
 
@@ -207,17 +278,19 @@ describe("parseRunOutcome", () => {
     );
     expect(outcome).toEqual({
       success: false,
+      outputs: [],
       error: "Enhancer 'UniSE' uploads audio to a remote service. Pass --allow-upload to consent.",
     });
   });
 
   it("falls back to the error code when no message is present", () => {
-    expect(parseRunOutcome('{"error":"missing_dependency"}')).toEqual({ success: false, error: "missing_dependency" });
+    expect(parseRunOutcome('{"error":"missing_dependency"}')).toEqual({ success: false, outputs: [], error: "missing_dependency" });
   });
 
   it("surfaces per-file failures and enhancement report paths", () => {
     expect(parseRunOutcome('{"files":[{"success":false,"error":"whisper failed"}]}')).toEqual({
       success: false,
+      outputs: [],
       error: "whisper failed",
     });
     const ok = parseRunOutcome(
@@ -226,17 +299,63 @@ describe("parseRunOutcome", () => {
     expect(ok).toEqual({
       success: true,
       output: "/o/clip_enhanced.wav",
+      outputs: ["/o/clip_enhanced.wav"],
       reportPath: "/o/clip_enhancement.json",
     });
   });
 
+  it("collects every output file, txt before srt", () => {
+    const outcome = parseRunOutcome(
+      '{"files":[{"success":true,"output":{"txt":"/o/clip.txt","srt":"/o/clip.srt"}}]}',
+    );
+    expect(outcome.outputs).toEqual(["/o/clip.txt", "/o/clip.srt"]);
+    expect(outcome.output).toBe("/o/clip.txt");
+    expect(outcome.reportPath).toBeUndefined();
+  });
+
   it("rejects non-JSON child output", () => {
-    expect(parseRunOutcome("ffmpeg died")).toEqual({ success: false, error: "unreadable child output" });
+    expect(parseRunOutcome("ffmpeg died")).toEqual({ success: false, outputs: [], error: "unreadable child output" });
   });
 
   it("derives report paths for any extension, or none", () => {
     expect(enhancementReportPath("/o/a_enhanced.flac")).toBe("/o/a_enhancement.json");
     expect(enhancementReportPath("/o/b_enhanced")).toBe("/o/b_enhancement.json");
+  });
+});
+
+describe("stepLine / meter / formatElapsed / truncation", () => {
+  it("labels step events, naming the file only while transcribing", () => {
+    expect(stepLine({ event: "step_start", file: "/a/clip.wav", step: "transcribe" })).toBe("Transcribing clip.wav");
+    expect(stepLine({ event: "step_progress", file: "/a/clip.wav", step: "transcribe", message: "42%" }))
+      .toBe("Transcribing clip.wav · 42%");
+    expect(stepLine({ event: "step_progress", file: "/a/clip.wav", step: "enhance", message: "denoise" }))
+      .toBe("Enhancing · denoise");
+    expect(stepLine({ event: "file_complete", file: "/a/clip.wav", success: true })).toBeNull();
+  });
+
+  it("draws meters clamped to the width", () => {
+    expect(meter(0, 4)).toBe("░░░░");
+    expect(meter(0.5, 4)).toBe("██░░");
+    expect(meter(1, 4)).toBe("████");
+    expect(meter(2, 4)).toBe("████");
+    expect(meter(-1, 4)).toBe("░░░░");
+    expect(meter(0.5, 0)).toBe("");
+  });
+
+  it("formats elapsed time as mm:ss or h:mm:ss", () => {
+    expect(formatElapsed(0)).toBe("00:00");
+    expect(formatElapsed(65)).toBe("01:05");
+    expect(formatElapsed(3600)).toBe("1:00:00");
+    expect(formatElapsed(7385)).toBe("2:03:05");
+  });
+
+  it("truncates keeping the head or the tail", () => {
+    expect(truncateEnd("abcdef", 6)).toBe("abcdef");
+    expect(truncateEnd("abcdef", 4)).toBe("abc…");
+    expect(truncateStart("abcdef", 4)).toBe("…def");
+    expect(truncateEnd("abcdef", 0)).toBe("");
+    expect(truncateStart("abcdef", 1)).toBe("f");
+    expect(truncateEnd("abcdef", 1)).toBe("a");
   });
 });
 
@@ -404,31 +523,25 @@ describe("scanMediaFiles", () => {
   });
 });
 
-describe("renderDoctorReport", () => {
-  it("lists how each model of a file-based backend resolves", () => {
-    const report = JSON.stringify({
-      ready: true,
-      dependencies: { ffmpeg: { available: true }, ffprobe: { available: true } },
-      backends: [{
-        displayName: "transcribe.cpp",
-        available: true,
-        models: [
-          { model: { id: "cohere-transcribe-2.0" }, status: "size-match" },
-          { model: { id: "cohere-transcribe-2.0-nano" }, status: "download" },
-          { model: { id: "parakeet-ultra" }, status: "error", error: "saved path is gone" },
-        ],
-      }],
+describe("parseDoctorReport", () => {
+  it("parses a doctor report with backends", () => {
+    const report = parseDoctorReport(JSON.stringify({
+      system: { node: "24", platform: "linux", arch: "x64" },
+      selectedBackend: "transcribe-cpp",
+      dependencies: { ffmpeg: { available: true, name: "ffmpeg" }, ffprobe: { available: true, name: "ffprobe" } },
+      backends: [{ name: "transcribe-cpp", displayName: "transcribe.cpp", selected: true, available: true, defaultModel: "cohere-transcribe-2.0", supportedModels: [] }],
       enhancers: [],
-    });
-    const text = renderDoctorReport(report);
-
-    expect(text).toContain("✓ transcribe.cpp");
-    expect(text).toContain("      cohere-transcribe-2.0\n");
-    expect(text).toContain("      cohere-transcribe-2.0-nano — downloads on first use\n");
-    expect(text).toContain("      parakeet-ultra — saved path is gone\n");
+      ready: true,
+      errors: [],
+      nextSteps: [],
+    }));
+    expect(report?.ready).toBe(true);
+    expect(report?.backends[0]?.displayName).toBe("transcribe.cpp");
   });
 
-  it("explains an unreadable report", () => {
-    expect(renderDoctorReport("not json")).toBe("Doctor run failed or produced unreadable output.");
+  it("rejects anything without a backends array", () => {
+    expect(parseDoctorReport("not json")).toBeNull();
+    expect(parseDoctorReport(JSON.stringify({ ready: true }))).toBeNull();
+    expect(parseDoctorReport(JSON.stringify([1, 2]))).toBeNull();
   });
 });

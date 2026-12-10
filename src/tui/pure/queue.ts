@@ -15,8 +15,10 @@ export interface QueueItem {
   path: string;
   sizeBytes: number;
   status: QueueItemStatus;
-  /** Output artifact path after a successful run (txt/srt or enhanced wav) */
+  /** Primary output artifact path after a successful run */
   output?: string;
+  /** Every result file that exists (txt, srt, enhancement wav) */
+  outputs?: string[];
   /** Enhancement report path, when the run produced one */
   reportPath?: string;
   error?: string;

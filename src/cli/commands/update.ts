@@ -109,102 +109,199 @@ export const updateCommand = new Command("update")
   .description("Update media-transcriber to the latest published version")
   .option("--check", "Only check for a new version without installing")
   .option("-y, --yes", "Skip the confirmation prompt")
+  .option("--json", "Machine-readable JSON output")
   .addHelpText("after", `
 Examples:
   $ media-transcriber update            Install the latest version
   $ media-transcriber update --check    Only report whether a new version exists
 `)
-  .action(async (opts: { check?: boolean; yes?: boolean }) => {
-    console.log(pc.bold(`\nmedia-transcriber update (current: v${packageVersion})\n`));
+  .action(async (opts: { check?: boolean; yes?: boolean; json?: boolean }) => {
+    const jsonMode = opts.json === true;
+    if (!jsonMode) {
+      console.log(pc.bold(`\nmedia-transcriber update (current: v${packageVersion})\n`));
+    }
+
+    interface UpdateReport {
+      current: string;
+      latest: string;
+      status: "up-to-date" | "newer" | "available" | "manual" | "installed" | "error";
+      context: InstallContext;
+      message?: string;
+    }
+
+    const manualLines = (): string[] => [
+      "Update manually with one of:",
+      `  npm install -g ${PACKAGE_NAME}@latest`,
+      `  npx ${PACKAGE_NAME}@latest`,
+    ];
+
+    const finish = (report: UpdateReport, code: number): never => {
+      if (jsonMode) {
+        console.log(JSON.stringify({
+          current: report.current,
+          latest: report.latest,
+          status: report.status,
+          context: report.context,
+          ...(report.message ? { message: report.message } : {}),
+        }));
+        process.exit(code);
+      }
+
+      const manual = (): void => printManualCommands();
+      switch (report.status) {
+        case "error":
+          console.error(pc.red(report.message ?? "Could not reach the npm registry to check the latest version."));
+          manual();
+          console.error("");
+          break;
+        case "up-to-date":
+          console.log(pc.green(`Already up to date (v${report.current} is the latest published version).\n`));
+          break;
+        case "newer":
+          console.log(pc.green(`You are running v${report.current}, which is newer than the latest published version (v${report.latest}).\n`));
+          break;
+        case "available":
+          console.log(`Update available: v${report.current} → v${pc.green(report.latest)}`);
+          console.log("");
+          console.log(pc.gray("Run 'media-transcriber update' to install it."));
+          console.log("");
+          break;
+        case "manual": {
+          const lines = (report.message ?? "").split("\n");
+          for (const line of lines) {
+            const gray = line.startsWith("  ") || line.startsWith("Use '") || line === "Update manually with one of:";
+            if (gray) console.log(pc.gray(line));
+            else console.log(pc.yellow(line));
+          }
+          console.log("");
+          break;
+        }
+        case "installed":
+          console.log(pc.green(`\nUpdated to ${PACKAGE_NAME}@${report.latest}.`));
+          console.log(pc.gray("If the version did not change yet, restart your terminal so PATH resolves the new install.\n"));
+          break;
+      }
+      process.exit(code);
+    };
 
     const latest = await fetchLatestVersion();
     if (!latest) {
-      console.error(pc.red("Could not reach the npm registry to check the latest version."));
-      printManualCommands();
-      console.error("");
-      process.exit(ExitCode.GENERAL_ERROR);
+      finish({
+        current: packageVersion,
+        latest: "",
+        status: "error",
+        context: "unknown",
+        message: "Could not reach the npm registry to check the latest version.",
+      }, ExitCode.GENERAL_ERROR);
     }
-
-    const comparison = compareSemver(latest, packageVersion);
-    if (comparison === 0) {
-      console.log(pc.green(`Already up to date (v${packageVersion} is the latest published version).\n`));
-      process.exit(ExitCode.SUCCESS);
-    }
-    if (comparison < 0) {
-      console.log(pc.green(`You are running v${packageVersion}, which is newer than the latest published version (v${latest}).\n`));
-      process.exit(ExitCode.SUCCESS);
-    }
-
-    console.log(`Update available: v${packageVersion} → v${pc.green(latest)}`);
-    console.log("");
 
     const execPath = fileURLToPath(import.meta.url);
     const context = detectInstallContext(execPath, await getNpmGlobalRoot(), hasGitEntry);
 
+    const comparison = compareSemver(latest!, packageVersion);
+    if (comparison === 0) {
+      finish({ current: packageVersion, latest: latest!, status: "up-to-date", context }, ExitCode.SUCCESS);
+    }
+    if (comparison < 0) {
+      finish({ current: packageVersion, latest: latest!, status: "newer", context }, ExitCode.SUCCESS);
+    }
+
     if (opts.check) {
-      console.log(pc.gray("Run 'media-transcriber update' to install it."));
-      console.log("");
-      process.exit(ExitCode.SUCCESS);
+      finish({ current: packageVersion, latest: latest!, status: "available", context }, ExitCode.SUCCESS);
     }
 
     if (context === "npx") {
-      console.log(pc.yellow("This copy was run from the npx cache, which does not update itself."));
-      console.log(pc.gray(`Use 'npx ${PACKAGE_NAME}@latest' for a one-off run, or install globally:`));
-      console.log(pc.gray(`  npm install -g ${PACKAGE_NAME}`));
-      console.log("");
-      process.exit(ExitCode.SUCCESS);
+      finish({
+        current: packageVersion,
+        latest: latest!,
+        status: "manual",
+        context,
+        message: [
+          "This copy was run from the npx cache, which does not update itself.",
+          `Use 'npx ${PACKAGE_NAME}@latest' for a one-off run, or install globally:`,
+          `  npm install -g ${PACKAGE_NAME}`,
+        ].join("\n"),
+      }, ExitCode.SUCCESS);
     }
 
     if (context === "git") {
-      console.log(pc.yellow("This copy comes from a git checkout; update it with git:"));
-      console.log(pc.gray("  git pull && npm install && npm run build"));
-      console.log("");
-      process.exit(ExitCode.SUCCESS);
+      finish({
+        current: packageVersion,
+        latest: latest!,
+        status: "manual",
+        context,
+        message: [
+          "This copy comes from a git checkout; update it with git:",
+          "  git pull && npm install && npm run build",
+        ].join("\n"),
+      }, ExitCode.SUCCESS);
     }
 
-    if (context === "npm-global") {
-      const interactive = process.stdin.isTTY === true;
-      if (!opts.yes && !interactive) {
-        console.log(pc.yellow("Non-interactive session: skipping the installer."));
-        printManualCommands();
-        console.log("");
-        process.exit(ExitCode.SUCCESS);
-      }
-      if (!opts.yes) {
-        // Interactive-only; lazy-loaded to keep prompt import cost off
-        // non-interactive invocations (deliberate dynamic-import exception).
-        const { confirm } = await import("@inquirer/prompts");
-        const proceed = await confirm({
-          message: `Install ${PACKAGE_NAME}@${latest} globally with npm?`,
-          default: true,
-        });
-        if (!proceed) {
-          printManualCommands();
-          console.log("");
-          process.exit(ExitCode.SUCCESS);
-        }
-      }
+    if (context === "unknown") {
+      finish({
+        current: packageVersion,
+        latest: latest!,
+        status: "manual",
+        context,
+        message: ["Could not determine how this copy was installed.", ...manualLines()].join("\n"),
+      }, ExitCode.SUCCESS);
+    }
 
-      try {
+    // npm-global
+    const interactive = process.stdin.isTTY === true;
+    if (!opts.yes && !interactive) {
+      finish({
+        current: packageVersion,
+        latest: latest!,
+        status: "manual",
+        context,
+        message: ["Non-interactive session: skipping the installer.", ...manualLines()].join("\n"),
+      }, ExitCode.SUCCESS);
+    }
+    if (!opts.yes) {
+      // Interactive-only; lazy-loaded to keep prompt import cost off
+      // non-interactive invocations (deliberate dynamic-import exception).
+      const { confirm } = await import("@inquirer/prompts");
+      const proceed = await confirm({
+        message: `Install ${PACKAGE_NAME}@${latest} globally with npm?`,
+        default: true,
+      });
+      if (!proceed) {
+        finish({
+          current: packageVersion,
+          latest: latest!,
+          status: "manual",
+          context,
+          message: manualLines().join("\n"),
+        }, ExitCode.SUCCESS);
+      }
+    }
+
+    try {
+      if (jsonMode) {
+        const subprocess = execa("npm", ["install", "-g", `${PACKAGE_NAME}@latest`], {
+          stdio: ["ignore", "pipe", "pipe"],
+          shell: process.platform === "win32",
+        });
+        subprocess.stdout?.on("data", chunk => process.stderr.write(chunk));
+        subprocess.stderr?.on("data", chunk => process.stderr.write(chunk));
+        await subprocess;
+      } else {
         await execa("npm", ["install", "-g", `${PACKAGE_NAME}@latest`], {
           stdio: "inherit",
           shell: process.platform === "win32",
         });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error(pc.red(`npm install failed: ${message}`));
-        printManualCommands();
-        console.error("");
-        process.exit(ExitCode.GENERAL_ERROR);
       }
-
-      console.log(pc.green(`\nUpdated to ${PACKAGE_NAME}@${latest}.`));
-      console.log(pc.gray("If the version did not change yet, restart your terminal so PATH resolves the new install.\n"));
-      process.exit(ExitCode.SUCCESS);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      finish({
+        current: packageVersion,
+        latest: latest!,
+        status: "error",
+        context,
+        message: `npm install failed: ${message}`,
+      }, ExitCode.GENERAL_ERROR);
     }
 
-    console.log(pc.yellow("Could not determine how this copy was installed."));
-    printManualCommands();
-    console.log("");
-    process.exit(ExitCode.SUCCESS);
+    finish({ current: packageVersion, latest: latest!, status: "installed", context }, ExitCode.SUCCESS);
   });

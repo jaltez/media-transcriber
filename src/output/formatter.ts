@@ -5,7 +5,7 @@ import type { BatchResult, ProgressEvent } from "../types/index.js";
 /**
  * Format batch results as structured JSON for agent consumption.
  */
-export function formatJson(result: BatchResult): string {
+export function formatJson(result: BatchResult & { backend?: string }): string {
   return JSON.stringify(result, null, 2);
 }
 

@@ -1,5 +1,6 @@
 import { Command, InvalidArgumentError, Option } from "commander";
 import { configSchema, type Config } from "../../config/schema.js";
+import { effective, loadSettingsForCli } from "../../config/settings.js";
 import { checkFfmpeg } from "../../deps/ffmpeg.js";
 import {
   registerBuiltinBackends,
@@ -189,8 +190,9 @@ Examples:
   $ media-transcriber setup whisper-local                   Guided local setup
   $ media-transcriber update                                Update media-transcriber
 `)
-  .action(async (input: string, output: string | undefined, opts: TranscribeOptions) => {
+  .action(async (input: string, output: string | undefined, opts: TranscribeOptions, command: Command) => {
     const jsonMode = opts.json === true;
+    const settings = await loadSettingsForCli(jsonMode);
 
     // Resolve input: file or directory?
     if (!existsSync(input)) {
@@ -223,9 +225,10 @@ Examples:
     // Resolve output folder
     const outputFolder = output
       ? output
-      : isSingleFile
-        ? dirname(input)
-        : null;
+      : (settings.transcribe.outputDir || undefined)
+        ?? (isSingleFile
+          ? dirname(input)
+          : null);
 
     if (!outputFolder) {
       const msg = "Output folder is required when transcribing a directory.\n"
@@ -240,7 +243,7 @@ Examples:
 
     // Build config
     const inputFolder = isSingleFile ? dirname(input) : input;
-    const outputFormats = opts.format ?? ["txt", "srt"];
+    const outputFormats = effective(command, "format", opts.format ?? ["txt", "srt"], settings.transcribe.formats, ["txt", "srt"]);
 
     if (opts.model && opts.preset) {
       const msg = "Use either --model or --preset, not both.";
@@ -253,7 +256,7 @@ Examples:
     }
     // Resolve the enhancement engine (optional extra, off by default)
     let enhancerName: "none" | EnhancerId = "none";
-    if (typeof opts.enhance === "string" || opts.enhance === true || opts.enhanceAudio === true) {
+    if (command.getOptionValueSource("enhance") === "cli" || command.getOptionValueSource("enhanceAudio") === "cli") {
       const requested = typeof opts.enhance === "string" ? opts.enhance.trim().toLowerCase() : "basic";
       if (!isEnhancerId(requested)) {
         const msg = `Unknown enhancement engine '${requested}'.\nAvailable engines: ${ENHANCER_IDS.join(", ")}\nRun 'media-transcriber doctor --enhancer <name>' to check enhancer availability.`;
@@ -265,13 +268,15 @@ Examples:
         process.exit(ExitCode.CONFIG_ERROR);
       }
       enhancerName = requested;
+    } else if (settings.transcribe.enhancer !== "none") {
+      enhancerName = settings.transcribe.enhancer;
     }
     if (opts.enhanceAudio === true && typeof opts.enhance !== "string" && opts.enhance !== true) {
       console.error(pc.yellow("Note: --enhance-audio is deprecated; use --enhance [engine]"));
     }
 
     registerBuiltinBackends();
-    const backendName = opts.backend ?? "whisper-local";
+    const backendName = effective(command, "backend", opts.backend ?? "whisper-local", settings.transcribe.backend, "whisper-local");
     const backend = getBackend(backendName);
 
     if (!backend) {
@@ -286,7 +291,11 @@ Examples:
     }
 
     const explicitModelPath = opts.modelPath ?? process.env[MODEL_PATH_ENV];
+    const savedModel = command.getOptionValueSource("model") !== "cli" && settings.transcribe.model !== ""
+      ? settings.transcribe.model
+      : undefined;
     let selectedModel = opts.model
+      ?? savedModel
       ?? (opts.preset ? modelForPreset(opts.preset, backend.name, backend.defaultModel) : backend.defaultModel);
     // A model file named without -m also names the model it holds.
     if (!opts.model && explicitModelPath) {
@@ -301,15 +310,18 @@ Examples:
         tempFolder: join(outputFolder, "temp"),
         backend: backend.name,
         whisperModel: selectedModel,
-        device: opts.device,
-        maxDurationSeconds: effectiveSplitThreshold(opts.splitThreshold, backend.capabilities().maxDurationSeconds),
+        device: effective(command, "device", opts.device ?? "auto", settings.transcribe.device, "auto"),
+        maxDurationSeconds: effectiveSplitThreshold(
+          effective(command, "splitThreshold", opts.splitThreshold, settings.transcribe.splitThreshold, undefined),
+          backend.capabilities().maxDurationSeconds,
+        ),
         enhancer: enhancerName,
-        enhanceProfile: opts.enhanceProfile,
+        enhanceProfile: effective(command, "enhanceProfile", opts.enhanceProfile, settings.transcribe.enhanceProfile, "asr"),
         enhanceOptions: {
-          declick: opts.declick === true,
-          humNotch: opts.humNotch !== false,
-          howlNotch: opts.howlNotch === true,
-          dfnAttenLimDb: opts.dfnAtten,
+          declick: effective(command, "declick", opts.declick === true, settings.enhanceOptions.declick, false),
+          humNotch: effective(command, "humNotch", opts.humNotch !== false, settings.enhanceOptions.humNotch, true),
+          howlNotch: effective(command, "howlNotch", opts.howlNotch === true, settings.enhanceOptions.howlNotch, false),
+          dfnAttenLimDb: effective(command, "dfnAtten", opts.dfnAtten, settings.enhanceOptions.dfnAtten, undefined),
         },
         allowUpload: opts.allowUpload === true || process.env["MEDIA_TRANSCRIBER_ALLOW_UPLOAD"] === "1",
         keepIntermediateFiles: opts.keepTemp === true,
@@ -317,8 +329,8 @@ Examples:
         outputFormats,
         localWhisperCommand: opts.whisperCommand ?? process.env[WHISPER_COMMAND_ENV],
         modelPath: explicitModelPath,
-        transcriptStyle: opts.style,
-        language: opts.language,
+        transcriptStyle: effective(command, "style", opts.style, settings.transcribe.style, "clean"),
+        language: effective(command, "language", opts.language, settings.transcribe.language || undefined, undefined),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -497,7 +509,7 @@ Examples:
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
 
       if (jsonMode) {
-        console.log(formatJson({ files: [result], summary: { totalFiles: 1, successful: result.success ? 1 : 0, failed: result.success ? 0 : 1, elapsed: Date.now() - startTime }, ...(modelFile ? { modelFile } : {}), warnings }));
+        console.log(formatJson({ backend: backend.name, files: [result], summary: { totalFiles: 1, successful: result.success ? 1 : 0, failed: result.success ? 0 : 1, elapsed: Date.now() - startTime }, ...(modelFile ? { modelFile } : {}), warnings }));
       } else if (result.success) {
         const outputs = [result.output.txt, result.output.srt].filter(Boolean).join(", ");
         console.error(pc.green(`\n✓ Transcription complete → ${outputs} (${elapsed}s)\n`));
@@ -553,7 +565,7 @@ Examples:
 
     // Output results
     if (jsonMode) {
-      console.log(formatJson({ ...result, ...(modelFile ? { modelFile } : {}), warnings }));
+      console.log(formatJson({ backend: backend.name, ...result, ...(modelFile ? { modelFile } : {}), warnings }));
     } else {
       console.error(formatHuman(result));
     }
