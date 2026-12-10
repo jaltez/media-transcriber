@@ -161,12 +161,15 @@ media-transcriber models scan --deep --path /mnt/s --path "D:\Models"
 # Always take a model from a file that already exists
 media-transcriber models use parakeet-ultra "/path/to/parakeet-ultra-Q8_0.gguf"
 
+# Bring a model's file into this app's cache, so runs load it from this filesystem instead of a slow or remote one
+media-transcriber models copy cohere-transcribe-2.0
+
 # Point one run at a file, or skip the search and rely on the saved path, this app's cache, or a download
 media-transcriber transcribe in.mp4 -b transcribe-cpp --model-path "/path/to/cohere-transcribe-2.0-Q8_0.gguf"
 media-transcriber transcribe in.mp4 -b transcribe-cpp -m cohere-transcribe-2.0-nano --no-model-scan
 ```
 
-Files are identified by their GGUF header rather than by name, so a renamed file or a hash-named cache blob still counts, while a GGUF the runtime cannot load is listed but never used. Interrupted downloads (`.part`, `.incomplete`) are ignored. Files are used where they lie; nothing is copied. `doctor` shows how each model resolves, and saved paths live in `models/pointers.json` inside the cache directory.
+Files are identified by their GGUF header rather than by name, so a renamed file or a hash-named cache blob still counts, while a GGUF the runtime cannot load is listed but never used. Interrupted downloads (`.part`, `.incomplete`) are ignored. Files are used where they lie, so nothing is duplicated; `models copy` brings one into this app's cache when it sits on another filesystem. `doctor` shows how each model resolves, and saved paths live in `models/pointers.json` inside the cache directory.
 
 ## Update
 
@@ -301,6 +304,7 @@ The TUI needs OpenTUI's native core: it re-execs under Bun >= 1.3.14 when availa
 - `--verify`: hash each candidate and compare it with the official file
 - `--json`: machine-readable output
 - `models use <model> <file>`: always take that model from the given GGUF file; models are `cohere-transcribe-2.0`, `cohere-transcribe-2.0-nano`, and `parakeet-ultra`
+- `models copy <model> [file]`: copy the file a run would use, or the given file, into this app's cache on this filesystem; the copy is checked against the original, a path saved with `models use` moves onto it, and runs load it from there
 
 ### `update`
 

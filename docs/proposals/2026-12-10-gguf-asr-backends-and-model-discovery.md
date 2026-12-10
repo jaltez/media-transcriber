@@ -267,8 +267,10 @@ origin are printed in the configuration block and included in `--json` output.
    `.sync.part`) are ignored.
 3. `--verify` (or first use, cached by path + size + mtime) → SHA-256 equals the catalogue hash →
    `verified`. Unknown hash with a valid header is reported as `unverified` and still usable.
-4. Files are used **in place**; nothing is copied. If the owning app replaces or deletes a file,
-   the fingerprint mismatch triggers re-resolution and a clear error.
+4. Files are used **in place**. `models copy <model>` is the one exception: it copies the file into
+   this app's cache (SHA-256 checked against the original, a saved path moved onto the copy) when the
+   file lies on a slow or remote filesystem. If the owning app replaces or deletes a file that is
+   used in place, the fingerprint mismatch triggers re-resolution and a clear error.
 
 **Command surface**
 
@@ -276,6 +278,7 @@ origin are printed in the configuration block and included in `--json` output.
 media-transcriber models scan [--deep] [--verify] [--path <dir>]... [--json]
 media-transcriber models list                                  # catalogue + how each model resolves here
 media-transcriber models use <model> <path>                   # save a pointer (see Q5)
+media-transcriber models copy <model> [path]                 # copy the file into this app's cache
 media-transcriber transcribe in.mp4 -b transcribe-cpp -m parakeet-ultra --model-path "<file>"
 ```
 
@@ -359,14 +362,16 @@ same list.
 | 11 s clip, Parakeet Ultra, whole command (model found through the cache, model loaded from the Windows drive) | 4–10 s |
 | 11 s clip, CPU (`-d cpu`): Parakeet Ultra / Cohere 2.0 / Cohere 2.0 Nano | 4.2 s / 9.0 s / 1.7 s |
 | Nano Q8_0 download (528 MB) with SHA-256 check, then first transcription | 8.4 s |
+| 11 s clip, Cohere 2.0, whole command: model read from the Windows drive / from a copy in this app's cache | 12.4 s / 3.0 s (15.6 s / 5.3 s with a cold page cache) |
+| `models copy cohere-transcribe-2.0` (2.35 GB, Windows drive to the Linux filesystem) | 38–42 s |
 
-Loading Cohere Transcribe 2.0 (2.2 GB) from the Windows drive takes about 11 s per process; a copy on the Linux filesystem was not measured.
+Loading Cohere Transcribe 2.0 (2.2 GB) from the Windows drive takes about 11 s per process; from the own cache on the Linux filesystem about 1.5 s.
 
 The offset fix, measured with `whisper-local` on a 23-minute file split into five parts: the last cue moved from 1393.9 s (31 s late) to 1369.8–1372.6 s, where the speech is.
 
 ### Known limits
 
-- A file is used where it lies. On WSL a model on a Windows drive is read over the 9p mount on every run.
+- A file is used where it lies. On WSL a model on a Windows drive is read over the 9p mount on every run, until `models copy` brings it into this app's cache.
 - The runtime is pinned to transcribe.cpp 0.6.0, whose Python bindings are marked "in development".
 - With `--device auto`, a GPU backend or out-of-memory error during a run makes the script start over on the CPU. This was exercised against a stand-in runtime only; a real GPU failure was not provoked.
 - The Windows-native and macOS search locations follow each OS's documented paths. They were not run on those systems, and the unit tests inject locations instead of deriving them.

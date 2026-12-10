@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { chmod, copyFile, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { cacheDirPath, PROBE_CACHE_KEYS, readProbeCache, writeProbeCache } from "../deps/cache.js";
+import { cacheDirPath, invalidateProbeCache, PROBE_CACHE_KEYS, readProbeCache, writeProbeCache } from "../deps/cache.js";
 import {
   CATALOG_MODEL_IDS,
   catalogModel,
@@ -12,7 +12,7 @@ import {
   type CatalogModel,
   type ModelArtifact,
 } from "./catalog.js";
-import { identifyModelFile, scanModels, type FoundModel, type ScanLocation, type ScanResult } from "./scan.js";
+import { identifyModelFile, scanModels, sha256OfFile, type FoundModel, type ScanLocation, type ScanResult } from "./scan.js";
 
 /** A catalogue model tied to the local file a run uses */
 export interface ResolvedModel {
@@ -109,6 +109,87 @@ export async function saveModelPointer(model: string, path: string): Promise<voi
   await mkdir(dirname(file), { recursive: true });
   const pointers = { ...(await readModelPointers()), [model]: resolve(path) };
   await writeFile(file, JSON.stringify(pointers, null, 2) + "\n", "utf-8");
+}
+
+/** The outcome of bringing a model's file into the own cache */
+export interface CopiedModel {
+  model: CatalogModel;
+  quant: string;
+  /** The file in the own cache that runs load from now on */
+  path: string;
+  /** False when the own cache already held this very file */
+  copied: boolean;
+  /** The file that was copied; absent when nothing was copied */
+  from?: string;
+  /** The saved path that was moved onto the copy; absent when there was none to move */
+  movedPointer?: string;
+}
+
+/**
+ * Bring a model's file into the own cache, so that runs load it from this
+ * filesystem instead of the network or Windows drive another application
+ * keeps it on. The copy is checked against the original before it is used, a
+ * path saved with `models use` is moved onto it, and later runs take the
+ * model from there.
+ */
+export async function copyModelToCache(
+  modelId: string,
+  options: { source?: string; locations?: ScanLocation[] } = {},
+): Promise<CopiedModel> {
+  const located = await locateModel(modelId, { explicitPath: options.source, locations: options.locations });
+  if (!("path" in located)) {
+    throw new Error(
+      `${located.model.displayName} is not on this machine yet. It is downloaded into the own cache on first use, so there is nothing to copy.`,
+    );
+  }
+
+  // A file of official size gets the official name; any other keeps its own.
+  const found = await identifyModelFile(located.path);
+  const target = resolve(join(cacheDirPath(), "transcribe.cpp", found.artifact?.file ?? basename(found.path)));
+  const original = await sha256OfFile(located.path);
+  const held = (await realpath(target).catch(() => null)) === (await realpath(located.path))
+    || (await sha256OfFile(target).catch(() => null)) === original;
+
+  let copied = false;
+  if (!held) {
+    if (await stat(target).then(() => true, () => false)) {
+      throw new Error(`${target} already holds a different file. Remove it, or rename the file to copy, and try again.`);
+    }
+
+    await mkdir(dirname(target), { recursive: true });
+    process.stderr.write(`Copying ${located.model.displayName} (${located.quant}) into the own cache…\n`);
+    // The copy lands beside the target and replaces it only once it matches the original.
+    const partPath = `${target}.part`;
+    try {
+      await copyFile(located.path, partPath);
+      // A file on a Windows drive is world-writable as seen from WSL; the copy is not.
+      await chmod(partPath, 0o644);
+      if ((await sha256OfFile(partPath)) !== original) {
+        throw new Error("the copy does not match the original");
+      }
+      await rename(partPath, target);
+    } catch (error) {
+      await rm(partPath, { force: true });
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Failed to copy ${located.path} to ${target}: ${reason}`);
+    }
+    // Runs remember where a search found a model; make the next one look again.
+    await invalidateProbeCache(PROBE_CACHE_KEYS.modelsFound);
+    copied = true;
+  }
+
+  const saved = (await readModelPointers())[located.model.id];
+  const movedPointer = saved && saved !== target ? saved : undefined;
+  if (movedPointer) await saveModelPointer(located.model.id, target);
+
+  return {
+    model: located.model,
+    quant: located.quant,
+    path: target,
+    copied,
+    ...(copied ? { from: located.path } : {}),
+    ...(movedPointer ? { movedPointer } : {}),
+  };
 }
 
 /**

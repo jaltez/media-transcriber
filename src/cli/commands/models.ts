@@ -3,7 +3,7 @@ import pc from "picocolors";
 import { ExitCode } from "../../types/index.js";
 import { CATALOG_MODEL_IDS, catalogModel } from "../../models/catalog.js";
 import { scanModels, type FoundModel, type ScanResult } from "../../models/scan.js";
-import { locateModel, MODEL_PATH_ENV, modelPointersFile, saveModelPointer } from "../../models/resolve.js";
+import { copyModelToCache, locateModel, MODEL_PATH_ENV, modelPointersFile, saveModelPointer } from "../../models/resolve.js";
 import { formatBytes } from "../../tui/pure/queue.js";
 
 interface ScanOptions {
@@ -48,6 +48,12 @@ function printScan(scan: ScanResult): void {
     rows.push([`  · ${id}`, "", "", `downloads on first use (${formatBytes(artifact.bytes)})`, "", ""]);
   }
   console.log(table(rows));
+  const inOwnCache = new Set(found.filter((model) => model.source === "own cache").map((model) => model.model.id));
+  if (found.some((model) => !inOwnCache.has(model.model.id))) {
+    console.log(
+      pc.gray("  'models copy <model>' brings a file into this app's cache, so runs load it from this filesystem."),
+    );
+  }
 
   console.log(pc.bold("\nOther speech-model files on this machine (not used by media-transcriber)"));
   if (scan.others.length === 0) {
@@ -122,19 +128,39 @@ const useCommand = new Command("use")
     console.log(pc.gray(`Saved in ${modelPointersFile()}`));
   });
 
+const copyCommand = new Command("copy")
+  .description("Copy a model's file into this app's cache, so runs load it from this filesystem instead of the one it lies on")
+  .argument("<model>", `Model to copy: ${CATALOG_MODEL_IDS.join(", ")}`)
+  .argument("[file]", "The file to copy; defaults to the file a run would use")
+  .action(async (modelId: string, file: string | undefined) => {
+    const copied = await copyModelToCache(modelId, { source: file }).catch((error: unknown) => {
+      console.error(pc.red(error instanceof Error ? error.message : String(error)));
+      process.exit(ExitCode.GENERAL_ERROR);
+    });
+
+    console.log(
+      `${pc.green("✓")} ${modelId} ${copied.copied ? "copied to" : "is already in this app's cache:"} ${copied.path} (${copied.quant})`,
+    );
+    if (copied.movedPointer) {
+      console.log(pc.gray("The path saved with 'models use' now points at this copy."));
+    }
+  });
+
 export const modelsCommand = new Command("models")
   .description("Find model files on this machine and point media-transcriber at them")
   .addCommand(scanCommand)
   .addCommand(useCommand)
+  .addCommand(copyCommand)
   .addHelpText("after", `
 A run with the transcribe-cpp backend takes its model file from, in order:
 --model-path or ${MODEL_PATH_ENV}, the path saved with 'models use', a copy
 found in the known model locations (run 'models scan' to see them), and finally
-a download. Files are used where they lie; nothing is copied.
+a download. Files are used where they lie; nothing is copied unless asked.
 
 Examples:
   $ media-transcriber models scan                      List usable model files and other speech models
   $ media-transcriber models scan --verify             Also check each file's SHA-256
   $ media-transcriber models scan --deep --path /mnt/s Crawl one folder for model files
   $ media-transcriber models use parakeet-ultra ~/models/parakeet-ultra-Q8_0.gguf
+  $ media-transcriber models copy cohere-transcribe-2.0    Bring its file into this app's cache
 `);

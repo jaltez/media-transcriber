@@ -1,11 +1,12 @@
-import { mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CATALOG_MODEL_IDS, catalogModel, identifyGguf } from "./catalog.js";
 import { parseGgufHeader, readGgufHeader } from "./gguf.js";
 import { scanModels, type ScanLocation } from "./scan.js";
-import { locateModel, pickModel, saveModelPointer } from "./resolve.js";
+import { copyModelToCache, locateModel, pickModel, readModelPointers, saveModelPointer } from "./resolve.js";
 import type { FoundModel } from "./scan.js";
 
 const STRING = 8;
@@ -333,6 +334,59 @@ describe("scanModels and locateModel", () => {
     await expect(locateModel("whisper-large-v3", { locations: [] })).rejects.toThrow(
       new RegExp(`Supported models: ${CATALOG_MODEL_IDS.join(", ")}`),
     );
+  });
+
+  it("copies the file a run would use into the own cache, where later runs take it from", async () => {
+    const target = join(root, "cache", "transcribe.cpp", "cohere-transcribe-2.0-Q8_0.gguf");
+    const original = join(app, "cohere-transcribe-2.0-Q8_0.gguf");
+    await chmod(original, 0o777);
+
+    expect(await copyModelToCache("cohere-transcribe-2.0", { locations })).toMatchObject({
+      copied: true,
+      path: target,
+      quant: "Q8_0",
+      from: original,
+    });
+    expect(await readFile(target)).toEqual(modelHeader("cohere_v2", "Cohere Transcribe 2.0"));
+    if (process.platform !== "win32") expect((await stat(target)).mode & 0o777).toBe(0o644);
+    // A later run searches the own cache too, and prefers it over the original location.
+    const withOwnCache: ScanLocation[] = [{ path: join(root, "cache", "transcribe.cpp"), label: "own cache" }, ...locations];
+    expect(await locateModel("cohere-transcribe-2.0", { locations: withOwnCache })).toMatchObject({ source: "own cache", path: target });
+    expect(await copyModelToCache("cohere-transcribe-2.0", { locations: withOwnCache })).toMatchObject({ copied: false, path: target });
+  });
+
+  it("copies a named file and moves a saved path onto the copy", async () => {
+    const file = join(root, "elsewhere", "parakeet-ultra-Q8_0.gguf");
+    await mkdir(join(root, "elsewhere"), { recursive: true });
+    await writeFile(file, modelHeader("parakeet", "Parakeet Ultra"));
+    await saveModelPointer("parakeet-ultra", file);
+    const target = join(root, "cache", "transcribe.cpp", "parakeet-ultra-Q8_0.gguf");
+
+    expect(await copyModelToCache("parakeet-ultra", { locations: [] })).toMatchObject({
+      copied: true,
+      path: target,
+      movedPointer: file,
+    });
+    expect((await readModelPointers())["parakeet-ultra"]).toBe(target);
+    expect(await locateModel("parakeet-ultra", { locations: [] })).toMatchObject({ source: "pointer", path: target });
+  });
+
+  it("refuses to replace a different file that already carries the target name", async () => {
+    const target = join(root, "cache", "transcribe.cpp", "cohere-transcribe-2.0-Q8_0.gguf");
+    const different = modelHeader("cohere_v2", "Cohere Transcribe 2.0", 18);
+    const elsewhere = join(root, "elsewhere", "cohere-transcribe-2.0-Q8_0.gguf");
+    await mkdir(join(root, "cache", "transcribe.cpp"), { recursive: true });
+    await writeFile(target, different);
+    await mkdir(join(root, "elsewhere"), { recursive: true });
+    await writeFile(elsewhere, modelHeader("cohere_v2", "Cohere Transcribe 2.0"));
+
+    await expect(copyModelToCache("cohere-transcribe-2.0", { source: elsewhere })).rejects.toThrow(/already holds a different file/);
+    expect(await readFile(target)).toEqual(different);
+    expect(existsSync(`${target}.part`)).toBe(false);
+  });
+
+  it("explains when the model is not on this machine", async () => {
+    await expect(copyModelToCache("parakeet-ultra", { locations: [] })).rejects.toThrow(/not on this machine yet/);
   });
 });
 
