@@ -7,7 +7,7 @@ import type { Config } from "../config/schema.js";
 import type { DependencyStatus, TranscriptSegment } from "../types/index.js";
 import { CATALOG_MODEL_IDS, catalogModel } from "../models/catalog.js";
 import { identifyModelFile, scanModels } from "../models/scan.js";
-import { locateModel, resolveModel, type ModelResolution, type ResolvedModel } from "../models/resolve.js";
+import { locateModel, resolveModel, type ModelProgressCallback, type ModelResolution, type ResolvedModel } from "../models/resolve.js";
 import { discoverTranscribeCpp } from "../deps/transcribe-cpp.js";
 import { writeTranscriptOutputs, type TranscriptPayload } from "./transcript-output.js";
 
@@ -61,11 +61,18 @@ export class TranscribeCppBackend implements TranscriptionBackend {
     };
   }
 
-  async prepareModel(model: string, options: { scan: boolean }): Promise<ResolvedModel> {
+  async prepareModel(
+    model: string,
+    options: { scan: boolean; onProgress?: ModelProgressCallback },
+  ): Promise<ResolvedModel> {
     const cached = this.resolved.get(model);
     if (cached) return cached;
 
-    const resolved = await resolveModel(model, { explicitPath: this.modelPath, scan: options.scan });
+    const resolved = await resolveModel(model, {
+      explicitPath: this.modelPath,
+      scan: options.scan,
+      onProgress: options.onProgress,
+    });
     this.resolved.set(model, resolved);
     return resolved;
   }

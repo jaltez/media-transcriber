@@ -9,7 +9,7 @@ import { Command } from "commander";
  * command keeps its current startup cost and runtime requirements.
  */
 export const tuiCommand = new Command("tui")
-  .description("Interactive terminal UI (requires Bun >= 1.3.14 or Node >= 26.4 with --experimental-ffi)")
+  .description("Interactive terminal UI (requires Bun >= 1.3.14 or Node.js >= 26.4)")
   .argument("[folder]", "Folder to open in the file browser (default: the current folder)")
   .action(async (folder: string | undefined) => {
     // Loaded dynamically so plain CLI invocations never touch OpenTUI.

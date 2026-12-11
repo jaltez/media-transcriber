@@ -1,6 +1,6 @@
-import { Command, InvalidArgumentError } from "commander";
+import { Command } from "commander";
 import pc from "picocolors";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { configSchema } from "../../config/schema.js";
@@ -14,10 +14,22 @@ import {
 import { runEnhancement } from "../../enhancers/chain.js";
 import type { EnhancementReport } from "../../types/index.js";
 import { ExitCode, SUPPORTED_EXTENSIONS } from "../../types/index.js";
-import { findInputFiles } from "../../pipeline/orchestrator.js";
-
-const SUPPORTED_FORMATS_DISPLAY = SUPPORTED_EXTENSIONS.map(e => e.slice(1)).join(", ");
-
+import {
+  cleanupRunTemp,
+  createRunTempFolder,
+  findInputFiles,
+  resolveOutputDirForFile,
+} from "../../pipeline/orchestrator.js";
+import {
+  exitWithJson,
+  failCli,
+  guardOutputNotMediaFile,
+  isSupportedMediaFile,
+  parseAttenDb,
+  parseEnhanceProfile,
+  reportMissingFfmpeg,
+  SUPPORTED_FORMATS_DISPLAY,
+} from "../shared.js";
 interface EnhanceCommandOptions {
   enhancer?: string;
   enhanceProfile?: "asr" | "master";
@@ -38,21 +50,6 @@ interface EnhanceFileResult {
   enhancement?: EnhancementReport;
 }
 
-function parseAttenDb(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 40) {
-    throw new InvalidArgumentError("Must be an integer between 0 and 40 (dB).");
-  }
-  return parsed;
-}
-
-function parseProfile(value: string): "asr" | "master" {
-  const profile = value.trim().toLowerCase();
-  if (profile !== "asr" && profile !== "master") {
-    throw new InvalidArgumentError("Unknown enhancement profile. Valid profiles: asr, master");
-  }
-  return profile;
-}
 
 /**
  * Standalone audio enhancement: audition the enhancement chain or produce
@@ -63,9 +60,9 @@ function parseProfile(value: string): "asr" | "master" {
 export const enhanceCommand = new Command("enhance")
   .description("Enhance audio with noise/hum reduction (audition or standalone use)")
   .argument("<input>", "Audio/video file or folder to enhance")
-  .argument("[output]", "Output folder (default: next to input file, required for folders)")
+  .argument("[output]", "Output folder (default: next to input file, or <folder>/enhanced for directories)")
   .option("--enhancer <name>", "Enhancement engine: basic, deepfilternet, unise", "basic")
-  .option("--enhance-profile <profile>", "Post-processing: asr (light, for transcription input) or master (listening grade)", parseProfile, "master")
+  .option("--enhance-profile <profile>", "Post-processing: asr (light, for transcription input) or master (listening grade)", parseEnhanceProfile, "master")
   .option("--declick", "Add declicking to the enhancement chain")
   .option("--no-hum-notch", "Skip mains-hum analysis and notch filtering")
   .option("--howl-notch", "Also notch sustained feedback howls")
@@ -83,6 +80,7 @@ Environment variables:
 
 Examples:
   $ media-transcriber enhance interview.wav                    Enhanced WAV next to the input
+  $ media-transcriber enhance ./cassettes                      Enhance a folder to ./cassettes/enhanced
   $ media-transcriber enhance ./cassettes ./out --enhancer deepfilternet
   $ media-transcriber enhance in.wav --report                  Also write an enhancement report
   $ media-transcriber doctor --enhancer deepfilternet          Check enhancer readiness
@@ -90,37 +88,41 @@ Examples:
   .action(async (input: string, output: string | undefined, opts: EnhanceCommandOptions, command: Command) => {
     const jsonMode = opts.json === true;
     const settings = await loadSettingsForCli(jsonMode);
-    const fail = (error: string, message: string, exitCode: number, extra?: Record<string, unknown>): never => {
-      if (jsonMode) {
-        console.log(JSON.stringify({ error, message, ...extra }));
-      } else {
-        console.error(pc.red(message));
-      }
-      process.exit(exitCode);
-    };
 
     // Resolve input/output (mirrors transcribe's file-vs-folder handling)
     if (!existsSync(input)) {
-      fail("input_not_found", `Input path does not exist: '${input}'`, ExitCode.CONFIG_ERROR);
+      return await failCli(jsonMode, "input_not_found", `Input path does not exist: '${input}'`, ExitCode.CONFIG_ERROR);
     }
 
     const isSingleFile = statSync(input).isFile();
-    if (isSingleFile) {
+    if (isSingleFile && !isSupportedMediaFile(input)) {
       const ext = extname(input).toLowerCase();
-      if (!(SUPPORTED_EXTENSIONS as readonly string[]).includes(ext)) {
-        fail("unsupported_format", `Unsupported file format '${ext}'.\nSupported formats: ${SUPPORTED_FORMATS_DISPLAY}`, ExitCode.CONFIG_ERROR);
+      return await failCli(
+        jsonMode,
+        "unsupported_format",
+        `Unsupported file format '${ext}'.\nSupported formats: ${SUPPORTED_FORMATS_DISPLAY}`,
+        ExitCode.CONFIG_ERROR,
+      );
+    }
+
+    if (output) {
+      const outputGuardError = guardOutputNotMediaFile(input, output, isSingleFile, "enhance");
+      if (outputGuardError) {
+        return await failCli(jsonMode, "config_error", outputGuardError, ExitCode.CONFIG_ERROR);
       }
     }
 
-    const outputFolder = output ?? (settings.enhance.outputDir || undefined) ?? (isSingleFile ? dirname(input) : null);
-    if (!outputFolder) {
-      const msg = "Output folder is required when enhancing a directory.\n" + pc.gray("Usage: media-transcriber enhance <folder> <output>");
-      if (jsonMode) {
-        console.log(JSON.stringify({ error: "missing_output", message: "Output folder is required when enhancing a directory." }));
-      } else {
-        console.error(pc.red(msg));
-      }
-      process.exit(ExitCode.CONFIG_ERROR);
+    let defaultedFolderOutput = false;
+    let outputFolder: string;
+    if (output) {
+      outputFolder = output;
+    } else if (settings.enhance.outputDir) {
+      outputFolder = settings.enhance.outputDir;
+    } else if (isSingleFile) {
+      outputFolder = dirname(input);
+    } else {
+      outputFolder = join(input, "enhanced");
+      defaultedFolderOutput = true;
     }
 
     // Preflight: ffmpeg + enhancer probes run concurrently; ffmpeg errors
@@ -133,17 +135,18 @@ Examples:
     const enhancer = getEnhancer(enhancerName);
     if (!enhancer) {
       const available = listEnhancers().join(", ");
-      if (jsonMode) {
-        console.log(JSON.stringify({ error: "config_error", message: `Unknown enhancer '${enhancerName}'. Available: ${available}` }));
-      } else {
-        console.error(pc.red(`Unknown enhancer '${enhancerName}'. Available enhancers: ${available}`));
-      }
-      process.exit(ExitCode.CONFIG_ERROR);
+      return await failCli(
+        jsonMode,
+        "config_error",
+        `Unknown enhancer '${enhancerName}'. Available enhancers: ${available}`,
+        ExitCode.CONFIG_ERROR,
+      );
     }
 
     const allowUpload = opts.allowUpload === true || process.env["MEDIA_TRANSCRIBER_ALLOW_UPLOAD"] === "1";
     if (enhancer.requiresUpload && !allowUpload) {
-      fail(
+      return await failCli(
+        jsonMode,
         "config_error",
         `Enhancer '${enhancer.displayName}' uploads audio to a remote service. Pass --allow-upload (or set MEDIA_TRANSCRIBER_ALLOW_UPLOAD=1) to consent.`,
         ExitCode.CONFIG_ERROR,
@@ -166,30 +169,40 @@ Examples:
     const enhancerStatusPromise = enhancer.checkAvailability();
     const ffmpegStatus = await ffmpegStatusPromise;
     if (!ffmpegStatus.ffmpeg.available || !ffmpegStatus.ffprobe.available) {
-      fail("missing_dependency", "FFmpeg and ffprobe are required for enhancement.", ExitCode.MISSING_DEPENDENCY, { dependencies: ffmpegStatus });
+      return await reportMissingFfmpeg(jsonMode, ffmpegStatus, "ffmpeg");
     }
 
     const enhancerStatus = await enhancerStatusPromise;
     if (!enhancerStatus.available) {
       if (jsonMode) {
-        console.log(JSON.stringify({ error: "missing_dependency", enhancer: enhancerStatus }));
-      } else {
-        console.error(pc.red(`\nEnhancer '${enhancer.displayName}' is not available: ${enhancerStatus.error}`));
-        if (enhancerStatus.installHint) {
-          console.error(pc.yellow(`  ${enhancerStatus.installHint}`));
-        }
-        console.error(pc.gray(`\nRun 'media-transcriber setup ${enhancer.name}' for guided setup, or 'media-transcriber doctor --enhancer ${enhancer.name}' for detailed diagnostics.\n`));
+        const message = `Enhancer '${enhancer.displayName}' is not available${enhancerStatus.error ? `: ${enhancerStatus.error}` : "."}`;
+        return await exitWithJson({ error: "missing_dependency", message, enhancer: enhancerStatus }, ExitCode.MISSING_DEPENDENCY);
       }
+      console.error(pc.red(`\nEnhancer '${enhancer.displayName}' is not available: ${enhancerStatus.error}`));
+      if (enhancerStatus.installHint) {
+        console.error(pc.yellow(`  ${enhancerStatus.installHint}`));
+      }
+      console.error(pc.gray(`\nRun 'media-transcriber setup ${enhancer.name}' for guided setup, or 'media-transcriber doctor --enhancer ${enhancer.name}' for detailed diagnostics.\n`));
       process.exit(ExitCode.MISSING_DEPENDENCY);
     }
 
-    // Collect files
-    const inputFiles = isSingleFile ? [input] : await findInputFiles(input);
+    // Collect files (exclude outputFolder and its temp dir so outputs/intermediates are never re-enhanced)
+    const baseTempFolder = join(outputFolder, "temp");
+    const inputFiles = isSingleFile ? [input] : await findInputFiles(input, [outputFolder, baseTempFolder]);
     if (inputFiles.length === 0) {
-      fail("no_input_files", `No audio or video files found in '${input}'`, ExitCode.NO_INPUT_FILES, { supportedFormats: SUPPORTED_EXTENSIONS });
+      return await failCli(
+        jsonMode,
+        "no_input_files",
+        `No audio or video files found in '${input}'`,
+        ExitCode.NO_INPUT_FILES,
+        { supportedFormats: SUPPORTED_EXTENSIONS },
+      );
     }
 
     if (!jsonMode) {
+      if (defaultedFolderOutput) {
+        console.error(pc.gray(`Output folder: ${outputFolder}`));
+      }
       console.error(pc.green(`\n=== Enhancement ===`));
       console.error(pc.gray(`  Engine:    ${enhancer.displayName}${enhancer.experimental ? pc.yellow(" (experimental)") : ""}`));
       console.error(pc.gray(`  Profile:   ${config.enhanceProfile}`));
@@ -205,110 +218,115 @@ Examples:
     // Run
     const startTime = Date.now();
     const results: EnhanceFileResult[] = [];
-    const tempFolder = join(outputFolder, "temp");
+    const runTempFolder = await createRunTempFolder(baseTempFolder);
 
-    for (let i = 0; i < inputFiles.length; i++) {
-      const filePath = inputFiles[i]!;
-      const baseName = basename(filePath, extname(filePath));
-
-      if (!jsonMode) {
-        console.error(pc.cyan(`[${i + 1}/${inputFiles.length}] ${basename(filePath)}`));
-      } else {
-        // NDJSON progress on stderr, mirroring transcribe's --json mode
-        process.stderr.write(`${JSON.stringify({ event: "file_start", file: filePath, fileNumber: i + 1, totalFiles: inputFiles.length })}\n`);
-      }
-
-      try {
-        const { outputFile, report } = await runEnhancement({
-          inputFile: filePath,
-          outputFolder: tempFolder,
-          baseName,
-          enhancer,
-          options: {
-            profile: config.enhanceProfile,
-            declick: config.enhanceOptions.declick,
-            humNotch: config.enhanceOptions.humNotch,
-            howlNotch: config.enhanceOptions.howlNotch,
-            loudnessTargetLufs: config.enhanceOptions.loudnessTargetLufs,
-            attenLimDb: config.enhanceOptions.dfnAttenLimDb,
-            allowUpload: config.allowUpload,
-          },
-          outputExt: ".wav",
-          onProgress: (percent, message) => {
-            if (!jsonMode && message) {
-              console.error(pc.gray(`    ${message}`));
-            } else if (!jsonMode) {
-              console.error(pc.gray(`    ${percent}%`));
-            }
-          },
-        });
-
-        // Move the product from temp to the output folder
-        await mkdir(outputFolder, { recursive: true });
-        const finalOutput = join(outputFolder, `${baseName}_enhanced.wav`);
-        await rename(outputFile, finalOutput);
-
-        const writeReport = effective(command, "report", opts.report === true, settings.enhance.report, false);
-        if (writeReport) {
-          const reportFile = join(outputFolder, `${baseName}_enhancement.json`);
-          await writeFile(reportFile, JSON.stringify({ ...report, outputFile: finalOutput }, null, 2));
-          if (!jsonMode) {
-            console.error(pc.gray(`    report:   ${reportFile}`));
-          }
-        }
+    try {
+      for (let i = 0; i < inputFiles.length; i++) {
+        const filePath = inputFiles[i]!;
+        const baseName = basename(filePath, extname(filePath));
 
         if (!jsonMode) {
-          const notches = [
-            ...report.analysis.humNotches.map(n => `${n.freq.toFixed(1)}Hz`),
-            ...report.analysis.howlNotches.map(n => `${n.freq.toFixed(1)}Hz`),
-          ];
-          const loudness = report.loudness?.afterLufs !== undefined && report.loudness.afterLufs !== null
-            ? `, ${report.loudness.afterLufs.toFixed(1)} LUFS`
-            : "";
-          console.error(pc.green(`    done: ${finalOutput}${notches.length > 0 ? `, notched ${notches.join(", ")}` : ""}${loudness}`));
-        }
-        if (jsonMode) {
-          process.stderr.write(`${JSON.stringify({ event: "file_complete", file: filePath, success: true })}\n`);
-        }
-        results.push({ input: filePath, output: finalOutput, success: true, enhancement: { ...report, outputFile: finalOutput } });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (!jsonMode) {
-          console.error(pc.red(`    failed: ${message}`));
+          console.error(pc.cyan(`[${i + 1}/${inputFiles.length}] ${basename(filePath)}`));
         } else {
-          process.stderr.write(`${JSON.stringify({ event: "file_complete", file: filePath, success: false, error: message })}\n`);
+          // NDJSON progress on stderr, mirroring transcribe's --json mode
+          process.stderr.write(`${JSON.stringify({ event: "file_start", file: filePath, fileNumber: i + 1, totalFiles: inputFiles.length })}\n`);
         }
-        results.push({ input: filePath, output: null, success: false, error: message });
-      }
-    }
 
-    // Remove temp intermediates when every file succeeded
-    if (results.every(r => r.success) && existsSync(tempFolder)) {
-      await rm(tempFolder, { recursive: true, force: true });
+        try {
+          const fileTempFolder = isSingleFile
+            ? runTempFolder
+            : join(runTempFolder, `file_${String(i + 1).padStart(4, "0")}`);
+          const { outputFile, report } = await runEnhancement({
+            inputFile: filePath,
+            outputFolder: fileTempFolder,
+            baseName,
+            enhancer,
+            options: {
+              profile: config.enhanceProfile,
+              declick: config.enhanceOptions.declick,
+              humNotch: config.enhanceOptions.humNotch,
+              howlNotch: config.enhanceOptions.howlNotch,
+              loudnessTargetLufs: config.enhanceOptions.loudnessTargetLufs,
+              attenLimDb: config.enhanceOptions.dfnAttenLimDb,
+              allowUpload: config.allowUpload,
+            },
+            outputExt: ".wav",
+            onProgress: (percent, message) => {
+              if (!jsonMode && message) {
+                console.error(pc.gray(`    ${message}`));
+              } else if (!jsonMode) {
+                console.error(pc.gray(`    ${percent}%`));
+              }
+            },
+          });
+
+          // Mirror nested subdirectories under outputFolder so files with the same basename never collide.
+          const fileOutputDir = isSingleFile
+            ? outputFolder
+            : resolveOutputDirForFile(filePath, input, outputFolder);
+          await mkdir(fileOutputDir, { recursive: true });
+          const finalOutput = join(fileOutputDir, `${baseName}_enhanced.wav`);
+          await rename(outputFile, finalOutput);
+
+          const writeReport = effective(command, "report", opts.report === true, settings.enhance.report, false);
+          if (writeReport) {
+            const reportFile = join(fileOutputDir, `${baseName}_enhancement.json`);
+            await writeFile(reportFile, JSON.stringify({ ...report, outputFile: finalOutput }, null, 2));
+            if (!jsonMode) {
+              console.error(pc.gray(`    report:   ${reportFile}`));
+            }
+          }
+
+          if (!jsonMode) {
+            const notches = [
+              ...report.analysis.humNotches.map(n => `${n.freq.toFixed(1)}Hz`),
+              ...report.analysis.howlNotches.map(n => `${n.freq.toFixed(1)}Hz`),
+            ];
+            const loudness = report.loudness?.afterLufs !== undefined && report.loudness.afterLufs !== null
+              ? `, ${report.loudness.afterLufs.toFixed(1)} LUFS`
+              : "";
+            console.error(pc.green(`    done: ${finalOutput}${notches.length > 0 ? `, notched ${notches.join(", ")}` : ""}${loudness}`));
+          }
+          if (jsonMode) {
+            process.stderr.write(`${JSON.stringify({ event: "file_complete", file: filePath, success: true })}\n`);
+          }
+          results.push({ input: filePath, output: finalOutput, success: true, enhancement: { ...report, outputFile: finalOutput } });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (!jsonMode) {
+            console.error(pc.red(`    failed: ${message}`));
+          } else {
+            process.stderr.write(`${JSON.stringify({ event: "file_complete", file: filePath, success: false, error: message })}\n`);
+          }
+          results.push({ input: filePath, output: null, success: false, error: message });
+        }
+      }
+    } finally {
+      await cleanupRunTemp(runTempFolder, baseTempFolder);
     }
 
     const elapsed = Date.now() - startTime;
     const successful = results.filter(r => r.success).length;
     const failed = results.length - successful;
 
+    const exitCode = failed === 0
+      ? ExitCode.SUCCESS
+      : successful > 0
+        ? ExitCode.PARTIAL_SUCCESS
+        : ExitCode.GENERAL_ERROR;
+
     if (jsonMode) {
-      console.log(JSON.stringify({
+      return await exitWithJson({
         files: results,
         summary: { totalFiles: results.length, successful, failed, elapsed },
-      }, null, 2));
-    } else {
-      console.error("");
-      if (failed === 0) {
-        console.error(pc.green(`Enhanced ${successful} file(s) in ${(elapsed / 1000).toFixed(1)}s → ${outputFolder}\n`));
-      } else {
-        console.error(pc.red(`Completed with ${failed} failure(s) out of ${results.length} file(s).\n`));
-      }
+      }, exitCode, true);
     }
 
+    console.error("");
     if (failed === 0) {
-      process.exit(ExitCode.SUCCESS);
-    } else if (successful > 0) {
-      process.exit(ExitCode.PARTIAL_SUCCESS);
+      console.error(pc.green(`Enhanced ${successful} file(s) in ${(elapsed / 1000).toFixed(1)}s → ${outputFolder}\n`));
+    } else {
+      console.error(pc.red(`Completed with ${failed} failure(s) out of ${results.length} file(s).\n`));
     }
-    process.exit(ExitCode.GENERAL_ERROR);
+    process.exit(exitCode);
   });

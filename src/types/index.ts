@@ -19,6 +19,19 @@ export type SupportedExtension = (typeof SUPPORTED_EXTENSIONS)[number];
 /** Output formats supported by Media Transcriber */
 export type OutputFormat = "txt" | "srt";
 
+/** Registry of built-in transcription backend ids (single source of truth) */
+export const BACKEND_IDS = [
+  "whisper-local",
+  "faster-whisper",
+  "whisper-cpp",
+  "parakeet",
+  "granite",
+  "voxtral",
+  "transcribe-cpp",
+  "whisper-api",
+] as const;
+
+export type BackendId = (typeof BACKEND_IDS)[number];
 
 /** Registry of built-in enhancement engine ids (single source of truth) */
 export const ENHANCER_IDS = ["basic", "deepfilternet", "unise"] as const;
@@ -27,9 +40,8 @@ export function isEnhancerId(value: string): value is EnhancerId {
   return (ENHANCER_IDS as readonly string[]).includes(value);
 }
 
- /** Audio enhancement engine identifiers */
+/** Audio enhancement engine identifiers */
 export type EnhancerId = (typeof ENHANCER_IDS)[number];
-
 /** Post-processing profile applied around the denoise engine */
 export type EnhanceProfileId = "asr" | "master";
 
@@ -147,6 +159,15 @@ export type ProgressEvent =
       step: PipelineStep;
       current: number;
       total: number;
+      fraction?: number;
+      message?: string;
+    }
+  | {
+      event: "model_progress";
+      model: string;
+      action: "download" | "copy";
+      bytes: number;
+      totalBytes?: number;
       message?: string;
     }
   | { event: "step_complete"; file: string; step: PipelineStep; message?: string }

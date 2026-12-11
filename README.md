@@ -11,22 +11,25 @@ npx media-transcriber doctor
 # Or install globally
 npm install -g media-transcriber
 
-# Update to the latest published version
-media-transcriber update
+# Open the interactive terminal UI (requires Bun >= 1.3.14 or Node >= 26.4)
+media-transcriber
 
-# Check readiness for the default local backend
+# Check readiness for your default backend
 media-transcriber doctor
 
-# If readiness fails, run guided setup
-media-transcriber setup whisper-local
+# Run guided setup (recommends a backend for your machine)
+media-transcriber setup
 
-# Transcribe a single file
+# Transcribe a single file or a folder
 media-transcriber transcribe ./meeting.mp4
+media-transcriber transcribe ./recordings
 
-# Interactive mode (optional; needs Bun or Node >= 26.4)
-media-transcriber tui
+# Save defaults shared by the CLI and TUI
+media-transcriber config set transcribe.backend transcribe-cpp
+
+# Update to the latest published version
+media-transcriber update
 ```
-
 ## Requirements
 
 - Node.js >= 18
@@ -58,50 +61,46 @@ media-transcriber transcribe ./recordings/interview.mp4
 # Single file, explicit output folder
 media-transcriber transcribe ./recordings/interview.mp4 ./transcripts
 
-# Folder input
+# Folder input (defaults to ./recordings/transcripts when output is omitted)
+media-transcriber transcribe ./recordings
 media-transcriber transcribe ./recordings ./transcripts
+
+# Preview resolved backend, model file, and output paths without running
+media-transcriber transcribe ./recordings --dry-run
 
 # Preset, model, and device
 media-transcriber transcribe ./data/input ./data/output --preset accurate
 media-transcriber transcribe ./data/input ./data/output -m medium -d cpu
 
 # NVIDIA Parakeet TDT 0.6B v3 (local, GPU recommended)
-media-transcriber transcribe ./data/input ./data/output -b parakeet
 media-transcriber transcribe ./data/input ./data/output -b parakeet -d cuda
 
 # Cohere Transcribe 2 and Parakeet Ultra on transcribe.cpp (reuses model files found on the machine)
 media-transcriber transcribe ./data/input ./data/output -b transcribe-cpp
-media-transcriber transcribe ./data/input ./data/output -b transcribe-cpp -m parakeet-ultra
-media-transcriber transcribe ./data/input ./data/output -b transcribe-cpp --style verbatim --language en
+media-transcriber transcribe ./data/input ./data/output -b transcribe-cpp -m parakeet-ultra --style verbatim --language en
 
-# Custom local Whisper command
+# Custom local Whisper command or OpenAI API backend
 media-transcriber transcribe ./meeting.mp4 --whisper-command "whisper"
-
-# OpenAI API backend
 media-transcriber transcribe ./data/input ./data/output -b whisper-api --api-key <key>
 
 # Split long files before transcription
 media-transcriber transcribe ./data/input ./data/output --split-threshold 900
 
-# Enhance degraded audio before transcription (opt-in)
+# Enhance degraded audio before transcription, or disable a saved enhancer for one run
 media-transcriber transcribe ./data/input ./data/output --enhance
+media-transcriber transcribe ./data/input ./data/output --no-enhance
 
 # Enhance only, without transcribing (audition the result first)
 media-transcriber enhance ./recording.wav ./out --report
 
-# Keep temporary files in ./data/output/temp
+# Keep temporary files, choose output format, or emit JSON
 media-transcriber transcribe ./data/input ./data/output --keep-temp
-
-# Output only subtitles
 media-transcriber transcribe ./data/input ./data/output -f srt
-
-# JSON output for agents
 media-transcriber transcribe ./data/input ./data/output --json
 ```
-
 ### Doctor
 
-Check readiness for the default or selected transcription path. Enhancer availability is always shown (remote enhancers are only probed when selected or with `--all`, so a plain `doctor` never makes network requests); a selected enhancer is fatal when missing:
+Check readiness for your saved or selected transcription path. `doctor` loads your saved `transcribe.backend` and `transcribe.enhancer` defaults unless overridden with flags. Local enhancer availability is always shown (remote enhancers are only probed with `--enhancer <name>` or `--all`, and skipped under `--all --no-remote`, so a plain `doctor` makes no network requests); a selected enhancer or a broken model path fails readiness.
 
 ```bash
 media-transcriber doctor
@@ -110,35 +109,38 @@ media-transcriber doctor --backend whisper-api --api-key <key>
 media-transcriber doctor --whisper-command "whisper"
 media-transcriber doctor --enhancer deepfilternet
 media-transcriber doctor --all
+media-transcriber doctor --all --no-remote
 media-transcriber doctor --json
 media-transcriber doctor --no-cache
 ```
 
-**Probe cache.** Discovering local Whisper or DeepFilterNet spawns a Python process that imports PyTorch, which costs seconds. Dependency probe results (ffmpeg, Whisper, DeepFilterNet, NeMo, CUDA availability) are therefore cached on disk and reused across commands: positive results for 1 hour, "not found" results for 10 minutes. This makes repeated `doctor` and `transcribe` runs start in a fraction of a second instead of re-probing every time. The cache is skipped automatically when `MEDIA_TRANSCRIBER_WHISPER_COMMAND` / `MEDIA_TRANSCRIBER_DFN_COMMAND` overrides are set, invalidated after a `setup` install, and self-heals if a cached tool stops launching. Bypass it for a single run with `--no-cache` (doctor) or `MEDIA_TRANSCRIBER_NO_CACHE=1` (any command). The cache lives in the platform cache directory (`~/.cache/media-transcriber` on Linux, `~/Library/Caches/media-transcriber` on macOS, `%LOCALAPPDATA%\media-transcriber\cache` on Windows) and can be redirected with `MEDIA_TRANSCRIBER_CACHE_DIR`.
+**Probe cache.** Discovering local Whisper or DeepFilterNet spawns a Python process that imports PyTorch, which costs seconds. Dependency probe results (ffmpeg, Whisper, DeepFilterNet, NeMo, CUDA availability) are cached on disk and reused across commands: positive results for 1 hour, "not found" results for 10 minutes. The cache is skipped automatically when `MEDIA_TRANSCRIBER_WHISPER_COMMAND` or `MEDIA_TRANSCRIBER_DFN_COMMAND` overrides are set, invalidated after a `setup` install, and self-heals if a cached tool stops launching. Bypass it for a single run with `--no-cache` (doctor) or `MEDIA_TRANSCRIBER_NO_CACHE=1` (any command). The cache lives in the platform cache directory (`~/.cache/media-transcriber` on Linux, `~/Library/Caches/media-transcriber` on macOS, `%LOCALAPPDATA%\media-transcriber\cache` on Windows) and can be redirected with `MEDIA_TRANSCRIBER_CACHE_DIR`.
 
 **Model search.** The `transcribe-cpp` backend looks for its model files at every run. Files an earlier search found are remembered for an hour and reused while their size and modification time are unchanged, so repeated runs skip the search; `models scan` and `doctor` always search anew.
 
 ### Setup
 
-Run guided setup when readiness fails:
+Run guided setup to check dependencies and install missing engines or FFmpeg. With no target, `setup` recommends an engine for your machine and lets you choose interactively:
 
 ```bash
+media-transcriber setup
+media-transcriber setup ffmpeg
+media-transcriber setup transcribe-cpp --set-default
 media-transcriber setup whisper-local
 media-transcriber setup faster-whisper
 media-transcriber setup whisper-cpp
 media-transcriber setup parakeet
 media-transcriber setup granite
 media-transcriber setup voxtral
-media-transcriber setup transcribe-cpp
 media-transcriber setup whisper-api
+media-transcriber setup deepfilternet
 ```
 
-Setup can offer to run package managers after confirmation, validates the result, and can run an optional smoke test. It does not write Media Transcriber config files or store API keys.
+Setup offers package-manager installs after confirmation, validates the result, can run a smoke test, and can save a newly configured backend as your default (`--set-default`). It never stores API keys.
 
-For `deepfilternet`, setup installs the `deepfilternet` Python tool (uv/pipx/pip) with `torchaudio` pinned below 2.9 — deepfilternet 0.5.6 is incompatible with newer torchaudio releases. The DeepFilterNet 3 model weights download automatically on first use.
+For `deepfilternet`, setup installs the `deepfilternet` Python tool (uv/pipx/pip) with `torchaudio` pinned below 2.9, because deepfilternet 0.5.6 is incompatible with newer torchaudio releases. The DeepFilterNet 3 model weights download automatically on first use.
 
-For `parakeet`, setup verifies a usable NVIDIA NeMo runtime (active Python or a uv-managed environment) and offers install paths: a uv-managed environment (nothing installed globally; the environment with NeMo + PyTorch is built automatically on first use) or `pip install "nemo-toolkit[asr]"` into the active Python.
-
+For `parakeet`, setup verifies a usable NVIDIA NeMo runtime (active Python or a uv-managed environment) and offers install paths: a uv-managed environment or `pip install "nemo-toolkit[asr]"` into the active Python.
 ### Models on this machine
 
 The `transcribe-cpp` backend reads GGUF model files that other applications use too (Handy, for one). Instead of downloading another copy, a run takes its model from the first place that has it:
@@ -149,26 +151,29 @@ The `transcribe-cpp` backend reads GGUF model files that other applications use 
 4. otherwise a download of the Q8_0 build into this app's cache, checked against the published SHA-256
 
 ```bash
-# The model files media-transcriber can use, then the other speech models found on the machine
+# List usable model files and other speech models found on the machine
 media-transcriber models scan
 
-# Also hash each file and compare it with the official publish
+# Hash each candidate and compare it with the official publish
 media-transcriber models scan --verify
 
-# Crawl further: the home folder and the Windows profiles visible from WSL, or only the folders you name
-media-transcriber models scan --deep --path /mnt/s --path "D:\Models"
+# Scan specific folders directly, or crawl home and Windows profiles with --deep
+media-transcriber models scan --path /mnt/s --path "D:\Models"
+media-transcriber models scan --deep
 
-# Always take a model from a file that already exists
+# Pre-download a catalogue model with progress and resume support
+media-transcriber models download cohere-transcribe-2.0
+
+# Pin a model to an existing GGUF file, copy it into the app cache, forget the pin, or remove cached files
 media-transcriber models use parakeet-ultra "/path/to/parakeet-ultra-Q8_0.gguf"
-
-# Bring a model's file into this app's cache, so runs load it from this filesystem instead of a slow or remote one
 media-transcriber models copy cohere-transcribe-2.0
+media-transcriber models forget parakeet-ultra
+media-transcriber models remove cohere-transcribe-2.0
 
-# Point one run at a file, or skip the search and rely on the saved path, this app's cache, or a download
+# Point one run at a file, or skip machine scanning and use saved path, cache, or download
 media-transcriber transcribe in.mp4 -b transcribe-cpp --model-path "/path/to/cohere-transcribe-2.0-Q8_0.gguf"
 media-transcriber transcribe in.mp4 -b transcribe-cpp -m cohere-transcribe-2.0-nano --no-model-scan
 ```
-
 Files are identified by their GGUF header rather than by name, so a renamed file or a hash-named cache blob still counts, while a GGUF the runtime cannot load is listed but never used. Interrupted downloads (`.part`, `.incomplete`) are ignored. Files are used where they lie, so nothing is duplicated; `models copy` brings one into this app's cache when it sits on another filesystem. `doctor` shows how each model resolves, and saved paths live in `models/pointers.json` inside the cache directory.
 
 ## Update
@@ -183,136 +188,138 @@ media-transcriber update --yes      # Skip the confirmation prompt
 
 Behavior depends on how media-transcriber is running: a global npm install is updated via `npm install -g media-transcriber@latest`; an npx run prints guidance (npx caches don't self-update — use `npx media-transcriber@latest`); a git checkout prints the `git pull` workflow.
 
-## Execution Options
+## Shared Settings and Precedence
 
-All parameters are passed at execution time (stateless CLI).
+The CLI and TUI share one JSON settings file (`media-transcriber config path`; override its location with `MEDIA_TRANSCRIBER_CONFIG`). Only values that differ from built-in defaults are written to disk. For every run option, precedence is:
 
-| Field | Type | Default | Description |
-| ---- | ---- | ---- | ---- |
-| `input` | string | required | Input file or folder |
-| `output` | string | optional for files, required for folders | Output folder |
-| `backend` | string | `whisper-local` | Transcription backend: `whisper-local`, `faster-whisper`, `whisper-cpp`, `parakeet`, `granite`, `voxtral`, `transcribe-cpp`, `whisper-api` |
-| `whisperModel` | string | backend default | Model name (e.g. `turbo` for whisper-local, `parakeet-tdt-0.6b-v3` for parakeet, `cohere-transcribe-2.0` or `parakeet-ultra` for transcribe-cpp, `gpt-transcribe` for whisper-api) |
-| `preset` | `fast`, `balanced`, or `accurate` | unset | Friendly quality preset (`whisper-local`, `faster-whisper`, and `whisper-cpp` map to `base`, `small`, `large-v3`) |
-| `device` | `auto`, `cuda`, or `cpu` | `auto` | Processing device policy |
-| `enhancer` | `none`, `basic`, `deepfilternet`, or `unise` | `none` | Audio enhancement engine |
-| `enhanceProfile` | `asr` or `master` | `asr` | Enhancement post-processing profile |
-| `enhanceOptions.declick` | boolean | `false` | Declicking in the enhancement chain |
-| `enhanceOptions.humNotch` | boolean | `true` | Mains-hum analysis/notching |
-| `enhanceOptions.howlNotch` | boolean | `false` | Feedback-howl notching |
-| `enhanceOptions.dfnAttenLimDb` | number | unset | DeepFilterNet attenuation limit (0-40) |
-| `enhanceOptions.loudnessTargetLufs` | number | `-16` | loudnorm target (master profile) |
-| `allowUpload` | boolean | `false` | Consent for remote enhancers |
-| `maxDurationSeconds` | number | `1200` (`86400` for `transcribe-cpp`) | Split files longer than this threshold; backends that segment long audio themselves declare a higher limit |
-| `keepIntermediateFiles` | boolean | `false` | Keep temp files with `--keep-temp` |
-| `tempFolder` | string | `<outputFolder>/temp` | Temp working folder |
-| `outputFormats` | `txt`, `srt`, or both | `txt,srt` | Output transcript formats |
-| `openaiApiKey` | string | env/flag | API key for OpenAI backend |
-| `localWhisperCommand` | string | env/flag | Override command for local Whisper |
-| `modelPath` | string | env/flag | Model file for backends that load one |
-| `transcriptStyle` | `clean` or `verbatim` | `clean` | Cohere Transcribe output style |
-| `language` | string | unset | Spoken language hint (ISO 639-1) |
+1. Explicit CLI flag
+2. Saved value in `config.json`
+3. Built-in default
 
+| Config key | Default | Description |
+| ---------- | ------- | ----------- |
+| `transcribe.backend` | `whisper-local` | Transcription backend: `whisper-local`, `faster-whisper`, `whisper-cpp`, `parakeet`, `granite`, `voxtral`, `transcribe-cpp`, `whisper-api` |
+| `transcribe.model` | `(engine default)` | Model name (e.g. `turbo`, `parakeet-tdt-0.6b-v3`, `cohere-transcribe-2.0`, `parakeet-ultra`, `gpt-transcribe`) |
+| `transcribe.language` | `(auto)` | Spoken language hint (ISO 639-1, e.g. `en`, `pt-br`) |
+| `transcribe.style` | `clean` | Cohere Transcribe output style: `clean` or `verbatim` |
+| `transcribe.formats` | `txt, srt` | Output formats: `txt`, `srt`, or both |
+| `transcribe.outputDir` | `(next to file)` | Default output folder for transcription |
+| `transcribe.device` | `auto` | Processing device policy: `auto`, `cuda`, or `cpu` |
+| `transcribe.splitThreshold` | `(engine limit)` | Split files longer than this duration in seconds (`1200` default; `86400` for `transcribe-cpp`) |
+| `transcribe.enhancer` | `none` | Pre-transcription audio enhancer: `none`, `basic`, `deepfilternet`, `unise` |
+| `transcribe.enhanceProfile` | `asr` | Enhancement profile during transcription: `asr` or `master` |
+| `enhance.engine` | `basic` | Default engine for `media-transcriber enhance` |
+| `enhance.profile` | `master` | Default profile for `media-transcriber enhance` |
+| `enhance.outputDir` | `(next to file)` | Default output folder for `media-transcriber enhance` |
+| `enhance.report` | `false` | Write `<name>_enhancement.json` next to each enhanced file |
+| `enhanceOptions.declick` | `false` | Declicking in the enhancement chain |
+| `enhanceOptions.humNotch` | `true` | Mains-hum analysis and notching |
+| `enhanceOptions.howlNotch` | `false` | Feedback-howl notching |
+| `enhanceOptions.dfnAtten` | `(engine default)` | DeepFilterNet attenuation limit in dB (`0` to `40`) |
+| `tui.theme` | `auto` | TUI theme: `auto`, `dark`, or `light` |
+| `tui.lastFolder` | `(unset)` | Last browsed folder in the TUI |
 ## Commands
 
 ### `transcribe <input> [output]`
 
-- Accepts either a single file or a directory.
-- For a single input file, `[output]` is optional. If omitted, output files are written next to the source file.
-- For a directory input, `[output]` is required.
+- Accepts a single file or a directory. Also registered as the default command (`media-transcriber file.mp4`).
+- For a single input file, `[output]` is optional; when omitted, outputs are written next to the source file.
+- For a directory input, omitting `[output]` (when no `transcribe.outputDir` is saved) writes to `<input>/transcripts`. Nested subfolders are mirrored under the output directory so same-basename files never overwrite each other.
 
 Options:
 
-- `-m, --model <name>`: Backend model name (depends on `--backend`; run `doctor` to list them)
-- `--preset <name>`: Quality preset: `fast`, `balanced`, or `accurate`
+- `-m, --model <name>`: Backend model name (run `doctor` to list supported models per backend)
+- `--preset <name>`: Quality preset (`fast`, `balanced`, or `accurate` for Whisper backends; overrides a saved model)
 - `-d, --device <type>`: Processing device: `auto`, `cuda`, or `cpu`
 - `-b, --backend <name>`: Transcription backend: `whisper-local`, `faster-whisper`, `whisper-cpp`, `parakeet`, `granite`, `voxtral`, `transcribe-cpp`, or `whisper-api`
-- `--enhance [engine]`: Enhance audio before transcription; engine: `basic` (default), `deepfilternet`, `unise`
+- `--enhance [engine]`: Enhance audio before transcription (`basic` when bare, or `deepfilternet`, `unise`, `none`)
+- `--no-enhance`: Disable audio enhancement for this run (overrides a saved `transcribe.enhancer`)
 - `--enhance-profile <profile>`: Enhancement post-processing: `asr` (default) or `master`
 - `--declick`: Add declicking to the enhancement chain
-- `--no-hum-notch`: Skip mains-hum analysis/notching during enhancement
+- `--no-hum-notch`: Skip mains-hum analysis and notching during enhancement
 - `--howl-notch`: Also notch sustained feedback howls
-- `--dfn-atten <dB>`: DeepFilterNet attenuation limit (0-40)
-- `--enhance-audio`: deprecated alias for `--enhance basic` (hidden from help)
-- `--split-threshold <seconds>`: Split files longer than this duration before transcription (default: 1200 s; `transcribe-cpp`, which segments long audio itself, uses its own 24-hour limit)
+- `--dfn-atten <dB>`: DeepFilterNet attenuation limit (0 to 40, DeepFilterNet only)
+- `--allow-upload`: Consent to uploading audio when using a remote enhancer (`unise`)
+- `--split-threshold <seconds>`: Split files longer than this duration before transcription
 - `--keep-temp`: Keep intermediate files in the temp folder
-- `-f, --format <formats>`: Comma-separated output formats, such as `txt`, `srt`, or `txt,srt`
-- `--json`: Emit machine-readable output to stdout and NDJSON progress events to stderr
-- `--model-path <file>`: Model file for backends that load one (`transcribe-cpp`); replaces the search and the download (env: `MEDIA_TRANSCRIBER_MODEL_PATH`). Without `-m`, the model is read from the file
-- `--no-model-scan`: Do not reuse model files other applications downloaded; take the saved path, this app's cache, or download
-- `--style <style>`: Cohere Transcribe output: `clean` (default) drops fillers and repetitions, `verbatim` keeps them
-- `--language <code>`: Spoken language for models that take a hint, as an ISO 639-1 code such as `en`; by default the model detects it
+- `-f, --format <formats>`: Comma-separated output formats (`txt`, `srt`, or `txt,srt`)
+- `--api-key <key>`: OpenAI API key for `whisper-api` (env: `OPENAI_API_KEY`)
+- `--whisper-command <cmd>`: Override command for local Whisper (env: `MEDIA_TRANSCRIBER_WHISPER_COMMAND`)
+- `--model-path <file>`: Model file for backends that load one (`transcribe-cpp`; env: `MEDIA_TRANSCRIBER_MODEL_PATH`)
+- `--no-model-scan`: Skip scanning other apps' model folders; use saved path, app cache, or download
+- `--style <style>`: Cohere Transcribe output style: `clean` or `verbatim`
+- `--language <code>`: Spoken language hint (ISO 639-1, e.g. `en`)
+- `--dry-run`: Print resolved settings, model resolution, and planned output paths without running
+- `--json`: Emit machine-readable JSON to stdout and NDJSON progress events to stderr
 
 ### `enhance <input> [output]`
 
-Standalone enhancement: produce cleaned audio without transcribing, e.g. to audition the result before committing to an enhanced transcription run.
+Standalone enhancement to produce cleaned audio (`<name>_enhanced.wav`) without transcribing.
 
-- Same input/output rules as `transcribe` (file or folder; folder requires `[output]`)
-- Writes `<name>_enhanced.wav` per input file
-- Engine is chosen with `--enhancer <name>` (default `basic`); tuning flags match `transcribe` (`--enhance-profile`, `--declick`, `--no-hum-notch`, `--howl-notch`, `--dfn-atten`, `--allow-upload`), defaulting to `--enhance-profile master`
-- `--report`: also writes `<name>_enhancement.json` with the exact filter stages, detected notches, and measured loudness
-- `--json`: machine-readable output to stdout, progress to stderr
+- Accepts a single file or a directory. For a single file, omitting `[output]` writes next to the source file; for a directory, omitting `[output]` (when no `enhance.outputDir` is saved) defaults to `<input>/enhanced`. Nested subfolders are mirrored under the output directory.
+- Engine is chosen with `--enhancer <name>` (default `basic`), with `--enhance-profile` (default `master`), `--declick`, `--no-hum-notch`, `--howl-notch`, `--dfn-atten`, and `--allow-upload`.
+- `--report`: also writes `<name>_enhancement.json` with filter stages, detected notches, and measured loudness.
+- `--json`: machine-readable JSON to stdout and NDJSON progress to stderr.
 
-### `tui`
+### `config`
 
-Interactive terminal UI (OpenTUI). Runs everything the CLI runs by executing the real CLI as a child process and streaming its `--json` progress events.
-
-- `s` opens the **staged-queue view**: every staged file across all folders with its status, `space` unstages, `a` clears the queue (running items are kept), `s`/`esc` returns to the browser — staged rows and search results keep their directory context in the name
-- Lists move with `↑↓`/`j k` and jump with `PgUp`/`PgDn`/`Home`/`End`; the footer always shows the cursor position as `x/N` next to the staged count
-- Main pane: Transcribe (backend, model, model file path, Cohere output style, preset, formats, output dir, device, enhancement engine + profile, split), Enhance (engine, profile, report), Doctor (live readiness panel, including where each model file comes from). Remote engines (`unise`) add an **Allow upload** consent toggle (`--allow-upload`); running `unise` without consent fails with the CLI's own message shown next to the run hint
-- Enhancement tuning is reachable from both forms: **Declick**, **Hum notch**, **Howl notch** appear once an engine runs, and **DFN atten** only for `deepfilternet` (matching the CLI flags `--declick`, `--no-hum-notch`, `--howl-notch`, `--dfn-atten`)
-- `r` runs pending and failed files only; `R` re-arms the whole queue first so finished files run again. The run hint counts `▶ done/total · elapsed` with the child's current step underneath, and ends with an `ok / failed / cancelled` summary toast
-- `c` cancels an active run without leaving the TUI: the child is killed, the current row is marked `✗ cancelled`, and the rest of the queue stays pending. `ctrl+c` behaves like `q` (it asks before quitting mid-run)
-- Rows keep their size when staged and show ✓/▶/✗ status; a failed row's error appears under the run hint when the cursor is on it
-- Folders that disappear or cannot be read say so and fall back to the parent instead of pretending to be empty; folders above 500 entries skip the size column to stay instant
-- `o` opens a finished output in your system app, `v` views an enhancement report, `?` shows all keys; quitting mid-run asks before killing the child process
+Show or update saved settings shared by the CLI and TUI:
 
 ```bash
-media-transcriber tui
+media-transcriber config                                       # List all keys with (custom) / (default) provenance
+media-transcriber config path                                  # Print config.json path
+media-transcriber config get transcribe.backend                # Read one key
+media-transcriber config set transcribe.backend transcribe-cpp # Save one default (also repairs a bad key)
+media-transcriber config reset transcribe.device               # Reset one key to its default
+media-transcriber config reset                                 # Remove config.json
 ```
 
-The TUI needs OpenTUI's native core: it re-execs under Bun >= 1.3.14 when available (or Node >= 26.4 with `--experimental-ffi`) and exits with a clear message otherwise. Every other subcommand works on any supported Node.
+Every `config` subcommand supports `--json`.
+
+### `tui [folder]`
+
+Interactive sidebar terminal UI (OpenTUI), also launched by bare `media-transcriber` on an interactive terminal. Runs every job through the real CLI in `--json` mode.
+
+- **Five screens (`1` to `5`, or click the sidebar):** `Transcribe`, `Enhance`, `Models`, `Setup`, and `Settings`, with live badges across all screens and keyboard navigation on the rail.
+- **Workbench (`Transcribe` / `Enhance`):** Browse folders and files (`↑↓`/`jk`, `Enter`/`→` open or stage, `←`/`h` parent, `space` toggle file or stage folder recursively, `a` add/clear all visible media, `t` toggle non-media files, `/` live recursive fuzzy search, `d` jump to path with `~` expansion, `p` or terminal paste to stage paths).
+- **Queue and inspection:** Switch panes with `Tab`/`Shift+Tab` or clicks. In the queue, `space`/`x` removes an item, `a` clears finished rows, `X` clears all non-running rows, `y` copies the output path, `o` opens the output in your system app, and `v` opens a word-wrapped viewer with tabs for `.txt`, `.srt`, `.wav`, and `_enhancement.json` reports.
+- **Running and progress:** `r` runs pending and failed files, `R` reruns everything, `c` stops any active job from any screen, `[` and `]` scroll the log, and `F` (or clicking the readiness line) jumps straight to Setup for an unavailable engine. Progress bars reflect real part/byte fractions and elapsed/ETA time, including live model downloads.
+- **Models, Setup, and Settings:** Scan, verify, download (`d`), copy to cache (`C`), pin (`u`), set as default run model (`s`), or delete cached models (`X`); inspect dependencies and run installers in place (`i`/`Enter`, `r` fresh re-check, `d` make default, `y` copy command); edit all defaults with live `(custom)` markers and in-place update checks.
+- **Discoverability:** `Ctrl+K` opens the command palette and `F1`/`?` opens key help. Quitting (`q`/`Ctrl+C`) asks for confirmation when a job is active.
+
+```bash
+media-transcriber
+media-transcriber tui ./recordings
+```
+
+The TUI requires OpenTUI's native core: it re-execs automatically under Bun >= 1.3.14 when on PATH, or under Node >= 26.4 (automatically enabling `--experimental-ffi`), and prints a clear message otherwise. Every other subcommand works on any supported Node.
 
 ### `doctor`
 
-- Checks `ffmpeg` and `ffprobe`
-- Shows system information
-- Checks readiness for the default backend, or a selected backend with `--backend <name>`
-- Shows the enhancer inventory; `--enhancer <name>` checks one enhancer and makes it fatal if missing
-- Accepts `--api-key` and `--whisper-command` so readiness can match a stateless transcribe invocation
-- Use `--all` to show backend inventory without making optional missing backends fatal
-- Use `--json` for machine-readable readiness output
-- Exits with a non-zero code when the selected/default transcription path is not ready
-- For backends that load model files, reports where each model resolves (found, downloads on first use, or why it cannot); `--model-path` is honored
+- Checks `ffmpeg`, `ffprobe`, your saved (or `-b`) backend, and enhancers.
+- Prints supported models per backend and resolves local model files; model errors mark readiness false and include recovery steps.
+- `--all` inspects every backend; `--no-remote` skips remote enhancer network probes; `--no-cache` bypasses the probe cache; `--json` outputs machine-readable JSON.
 
-### `setup [backend|enhancer]`
+### `setup [target]`
 
-- Guides FFmpeg/ffprobe installation when missing
-- Guides local Whisper setup through uv tool, pipx, pip, or existing installs
-- `setup parakeet` verifies or installs the NVIDIA NeMo runtime (active Python or uv-managed environment)
-- `setup faster-whisper`, `setup granite`, and `setup voxtral` verify or install their runtimes (active Python or uv-managed environment)
-- `setup whisper-cpp` reports whether `whisper-cli` is reachable and prints install paths (Homebrew, conda-forge, build from source) plus the `MEDIA_TRANSCRIBER_WHISPERCPP_COMMAND` override
-- `setup transcribe-cpp` verifies the transcribe.cpp runtime (active Python or uv-managed environment) and shows where each model file would come from
-- `setup deepfilternet` guides the optional enhancer install (with the torchaudio<2.9 pin) and offers a smoke test
-- Validates API credentials without storing secrets
-- Offers an optional smoke test after readiness succeeds
+- With no argument, recommends a backend for this machine and lets you pick interactively.
+- Supports `ffmpeg`, any backend (`transcribe-cpp`, `whisper-local`, `faster-whisper`, `whisper-cpp`, `parakeet`, `granite`, `voxtral`, `whisper-api`), and enhancers (`deepfilternet`, `unise`).
+- `--set-default` saves the configured backend to `config.json` when ready.
+- `--json` outputs the install plan; `--install <choice>` runs a non-interactive install option and streams NDJSON progress with `--json`.
 
 ### `models`
 
-- `models scan`: lists the model files media-transcriber can use (quantization, size, location, path), then the other speech-model files found on the machine, interrupted downloads included, so duplicates are visible
-- `--deep`: also crawl the home folder and the Windows profiles visible from WSL, or only the folders given with `--path <dir>` (repeatable); slower
-- `--verify`: hash each candidate and compare it with the official file
-- `--json`: machine-readable output
-- `models use <model> <file>`: always take that model from the given GGUF file; models are `cohere-transcribe-2.0`, `cohere-transcribe-2.0-nano`, and `parakeet-ultra`
-- `models copy <model> [file]`: copy the file a run would use, or the given file, into this app's cache on this filesystem; the copy is checked against the original, a path saved with `models use` moves onto it, and runs load it from there
+- `models scan [--deep] [--path <dir>] [--verify] [--json]`: lists usable GGUF models and other speech models on the machine; `--path` scans the specified folders directly without requiring `--deep`.
+- `models download <model> [--quant <quant>] [--json]`: downloads an official model artifact into the app cache with free-space check, HTTP Range resume, SHA-256 verification, and live progress.
+- `models use <model> <file> [--json]`: pins a model to an existing GGUF file.
+- `models copy <model> [file] [--json]`: copies a model into the app cache with progress and verification.
+- `models forget <model> [--json]`: removes the saved path pin for a model.
+- `models remove <model> [--json]`: deletes cached `.gguf` / `.part` files for a model from the app cache.
 
 ### `update`
 
-- Compares the installed version with the npm registry and updates in place
-- Global npm installs: runs `npm install -g media-transcriber@latest` after confirmation (`--yes` to skip)
-- npx runs: prints guidance (use `npx media-transcriber@latest`); git checkouts: prints the `git pull` workflow
-- `--check`: only report whether a new version is available
-
+- Compares the installed version with the npm registry and updates global npm installs in place (`--check`, `--yes`, `--json`).
+- Prints actionable instructions for `npx` runs and `git` checkouts.
 ## Audio Enhancement
 
 Opt-in preprocessing for degraded sources (cassettes, field recordings, noisy rooms). Off by default: modern Whisper is noise-robust, and aggressive denoising can occasionally hurt accuracy on already-usable audio — for best results, A/B a sample with and without `--enhance`.
@@ -337,6 +344,7 @@ Transparency: the exact ffmpeg filter stages and engine command used per file ar
 media-transcriber transcribe ./data/input ./data/output --json 2>/dev/null
 ```
 
+In `--json` mode, CLI argument and option errors also emit `{ "error": "config_error", "message": "..." }` to stdout and exit with code `3`.
 ### Progress Events (stderr)
 
 In `--json` mode, NDJSON progress events are emitted to stderr.
@@ -352,12 +360,11 @@ media-transcriber transcribe ./data/input ./data/output --json 1>result.json
 | Code | Meaning |
 | ---- | ------- |
 | `0` | Success (all files transcribed) |
-| `1` | General error |
+| `1` | General error (or CLI argument parse error in human mode) |
 | `2` | Missing dependency |
-| `3` | Configuration/argument error |
+| `3` | Configuration, validation, or (`--json`) CLI argument error |
 | `4` | No input files found |
 | `10` | Partial success |
-
 ## Supported Formats
 
 Input: `.m4a`, `.mp3`, `.mp4`, `.mkv`, `.wav`, `.flac`, `.ogg`, `.webm`

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isQualityPreset, modelForPreset } from "./presets.js";
+import { hasPresetSupport, isQualityPreset, modelForPreset } from "./presets.js";
 
 describe("quality presets", () => {
   it("recognizes supported preset names", () => {
@@ -25,5 +25,16 @@ describe("quality presets", () => {
   it("uses the backend default for non-Whisper backends", () => {
     expect(modelForPreset("accurate", "whisper-api", "whisper-1")).toBe("whisper-1");
     expect(modelForPreset("accurate", "parakeet", "parakeet-tdt-0.6b-v3")).toBe("parakeet-tdt-0.6b-v3");
+  });
+
+  it("reports whether a backend supports quality presets", () => {
+    expect(hasPresetSupport("whisper-local")).toBe(true);
+    expect(hasPresetSupport("faster-whisper")).toBe(true);
+    expect(hasPresetSupport("whisper-cpp")).toBe(true);
+    expect(hasPresetSupport("whisper-api")).toBe(false);
+    expect(hasPresetSupport("parakeet")).toBe(false);
+    expect(hasPresetSupport("transcribe-cpp")).toBe(false);
+    expect(hasPresetSupport("granite")).toBe(false);
+    expect(hasPresetSupport("voxtral")).toBe(false);
   });
 });

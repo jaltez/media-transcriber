@@ -32,10 +32,12 @@ export interface DirEntry {
   supported: boolean;
 }
 
+export const MEDIA_EXTENSIONS = SUPPORTED_EXTENSIONS;
+
 export function isSupportedMediaPath(path: string): boolean {
   const dot = path.lastIndexOf(".");
   if (dot === -1) return false;
-  return (SUPPORTED_EXTENSIONS as readonly string[]).includes(path.slice(dot).toLowerCase());
+  return (MEDIA_EXTENSIONS as readonly string[]).includes(path.slice(dot).toLowerCase());
 }
 
 /** Above this many entries the size column is dropped to keep listing instant. */
@@ -173,6 +175,22 @@ export function resetForRerun(items: QueueItem[]): QueueItem[] {
 export function displayPath(path: string, maxWidth: number): string {
   if (path.length <= maxWidth) return path.padEnd(maxWidth);
   return `…${path.slice(-(maxWidth - 1))}`;
+}
+
+/** Fit a path in maxWidth cells without trailing padding, keeping the tail. */
+export function compactPath(path: string, maxWidth: number): string {
+  if (maxWidth <= 0) return "";
+  if (path.length <= maxWidth) return path;
+  if (maxWidth === 1) return path.slice(-1);
+  return `…${path.slice(-(maxWidth - 1))}`;
+}
+
+/** Truncate a border title so OpenTUI never drops it when wider than box.width - 4. */
+export function fitBorderTitle(text: string, paneWidth: number): string {
+  const width = Number.isFinite(paneWidth) ? Math.floor(paneWidth) : 0;
+  const max = Math.max(4, width - 4);
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 1)}…`;
 }
 
 export function displayName(path: string, maxWidth: number): string {

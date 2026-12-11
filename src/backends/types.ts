@@ -5,7 +5,7 @@ import type {
   TranscriptSegment,
 } from "../types/index.js";
 import type { Config } from "../config/schema.js";
-import type { ModelResolution, ResolvedModel } from "../models/resolve.js";
+import type { ModelProgressCallback, ModelResolution, ResolvedModel } from "../models/resolve.js";
 
 export interface BackendCapabilities {
   maxInputBytes?: number;
@@ -50,7 +50,10 @@ export interface TranscriptionBackend {
    * disk (downloading them if nothing local is found) and report where they
    * came from. Later transcribe() calls reuse the resolved file.
    */
-  prepareModel?(model: string, options: { scan: boolean }): Promise<ResolvedModel>;
+  prepareModel?(
+    model: string,
+    options: { scan: boolean; onProgress?: ModelProgressCallback },
+  ): Promise<ResolvedModel>;
 
   /** Backends that load a model file: where each supported model resolves here, without downloading */
   checkModels?(): Promise<ModelResolution[]>;

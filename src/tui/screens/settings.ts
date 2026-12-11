@@ -1,7 +1,14 @@
 import { BoxRenderable, TextRenderable } from "@opentui/core";
 import { dirname } from "node:path";
 import { getBackend, listBackends, registerBuiltinBackends } from "../../backends/registry.js";
-import { DEFAULT_SETTINGS, settingsPath, type Settings } from "../../config/settings.js";
+import {
+  customizedSettingKeys,
+  DEFAULT_SETTINGS,
+  settingsPath,
+  TRANSCRIBE_ENHANCERS,
+  type Settings,
+} from "../../config/settings.js";
+import type { BackendId } from "../../types/index.js";
 import { packageVersion } from "../../version.js";
 import {
   buildUpdateCheckArgs,
@@ -9,10 +16,10 @@ import {
   parseUpdateReport,
 } from "../pure/reports.js";
 import { truncateStart, truncateEnd } from "../pure/args.js";
+import { expandHome } from "../pure/paste-paths.js";
 import { SYM, toneColor, type Tone } from "../theme.js";
-import { ListView, makePane, type RowSpec } from "../widgets.js";
+import { fitBorderTitle, ListView, makePane, navCommands, type RowSpec } from "../widgets.js";
 import type { Screen, ScreenHost } from "../app.js";
-
 /**
  * The Settings screen: the saved defaults the CLI starts from, the theme,
  * and update handling. Every change writes through host.updateSettings and
@@ -75,41 +82,79 @@ function wrap(text: string, width: number): string[] {
   return lines;
 }
 
+function firstLine(text?: string): string {
+  if (!text) return "";
+  return text.split(/\r?\n/).map(line => line.trim()).find(line => line.length > 0) ?? "";
+}
+
+function updateCommandForContext(context?: string): string {
+  if (context === "git") return "git pull && npm install && npm run build";
+  if (context === "npx") return "npx media-transcriber@latest";
+  return "npm install -g media-transcriber@latest";
+}
+
 export function createSettingsScreen(host: ScreenHost): Screen {
   const { state, ctx } = host;
   const renderer = ctx.renderer;
   const p = () => ctx.palette();
 
+  registerBuiltinBackends();
+
+  function paneWidths(): { listW: number; actionsW: number } {
+    const railW = renderer.width < 96 ? 14 : 16;
+    const avail = Math.max(50, renderer.width - railW);
+    const actionsW = Math.min(44, Math.max(30, Math.floor(avail * 0.44)));
+    const listW = Math.max(24, avail - actionsW);
+    return { listW, actionsW };
+  }
+
   const root = new BoxRenderable(renderer, { flexDirection: "row", flexGrow: 1 });
   const listPane = makePane(ctx, {
     id: "list",
-    title: () => "Settings",
+    title: () => fitBorderTitle("Settings", paneWidths().listW),
+    bottomTitle: () => fitBorderTitle(listBottomTitle(rowSpecs()), paneWidths().listW),
     onMouseDown: () => host.focus("list"),
     flexDirection: "column",
     flexGrow: 1,
     flexShrink: 1,
-    minWidth: 30,
+    minWidth: 24,
   });
   const listHost = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
   listPane.add(listHost);
 
   const actionsPane = makePane(ctx, {
     id: "help",
-    title: () => focusedLabel(),
+    title: () => fitBorderTitle(focusedLabel(), paneWidths().actionsW),
     onMouseDown: () => host.focus("list"),
     flexDirection: "column",
     width: 44,
     flexShrink: 0,
-    minWidth: 44,
+    minWidth: 30,
   });
-  const helpHost = new BoxRenderable(renderer, { flexDirection: "column" });
-  const updateStatus = new TextRenderable(renderer, { content: "", height: 1, overflow: "hidden", wrapMode: "none" });
+  const helpHost = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0 });
+  const HELP_ROWS = 9;
+  const helpLines: TextRenderable[] = [];
+  for (let i = 0; i < HELP_ROWS; i += 1) {
+    const line = new TextRenderable(renderer, {
+      content: "",
+      height: 1,
+      overflow: "hidden",
+      wrapMode: "none",
+      visible: false,
+    });
+    helpLines.push(line);
+    helpHost.add(line);
+  }
+  const updateStatus = new TextRenderable(renderer, {
+    content: "",
+    height: 1,
+    flexShrink: 0,
+    overflow: "hidden",
+    wrapMode: "none",
+    visible: false,
+  });
   actionsPane.add(helpHost);
   actionsPane.add(updateStatus);
-
-  root.add(listPane);
-  root.add(actionsPane);
-
   let cursor = 0;
 
   function warnInvalid(label: string): void {
@@ -220,13 +265,10 @@ export function createSettingsScreen(host: ScreenHost): Screen {
 
   function rows(): SettingRow[] {
     const s = state.settings;
-    const backends = (): readonly string[] => {
-      registerBuiltinBackends();
-      return listBackends();
-    };
+    const backends = (): readonly string[] => listBackends();
     return [
       cycleRow("Engine", "transcribe.backend", backends, () => s.transcribe.backend, () => s.transcribe.backend, value => writeSettings(draft => {
-        draft.transcribe.backend = value;
+        draft.transcribe.backend = value as BackendId;
         const supported = getBackend(value)?.supportedModels() ?? [];
         if (!supported.includes(draft.transcribe.model)) draft.transcribe.model = "";
       }), () => HELP.engine, "Transcription"),
@@ -243,9 +285,17 @@ export function createSettingsScreen(host: ScreenHost): Screen {
         const parts = value.split(",").map(part => part.trim()).filter((part): part is "txt" | "srt" => part === "txt" || part === "srt");
         if (parts.length > 0) draft.transcribe.formats = parts;
       }), () => HELP.formats),
-      textSettingRow("Output", "transcribe.outputDir", "(next to each file)", () => (s.transcribe.outputDir === "" ? "(next to each file)" : s.transcribe.outputDir), () => s.transcribe.outputDir, value => writeSettings(draft => { draft.transcribe.outputDir = value; }), () => HELP.output),
+      textSettingRow("Output", "transcribe.outputDir", "(next to each file)", () => (s.transcribe.outputDir === "" ? "(next to each file)" : s.transcribe.outputDir), () => s.transcribe.outputDir, value => writeSettings(draft => { draft.transcribe.outputDir = value ? expandHome(value) : ""; }), () => HELP.output),
       cycleRow("Device", "transcribe.device", () => ["auto", "cuda", "cpu"], () => s.transcribe.device, () => s.transcribe.device, value => writeSettings(draft => { draft.transcribe.device = value as Settings["transcribe"]["device"]; }), () => HELP.device),
-      cycleRow("Enhance first", "transcribe.enhancer", () => ["off", "basic", "deepfilternet", "unise"], () => s.transcribe.enhancer, () => s.transcribe.enhancer, value => writeSettings(draft => { draft.transcribe.enhancer = value as Settings["transcribe"]["enhancer"]; }), () => HELP.enhanceFirst),
+      cycleRow(
+        "Enhance first",
+        "transcribe.enhancer",
+        () => TRANSCRIBE_ENHANCERS,
+        () => (s.transcribe.enhancer === "none" ? "off" : s.transcribe.enhancer),
+        () => s.transcribe.enhancer,
+        value => writeSettings(draft => { draft.transcribe.enhancer = value as Settings["transcribe"]["enhancer"]; }),
+        () => HELP.enhanceFirst,
+      ),
       cycleRow("Profile", "transcribe.enhanceProfile", () => ["asr", "master"], () => s.transcribe.enhanceProfile, () => s.transcribe.enhanceProfile, value => writeSettings(draft => { draft.transcribe.enhanceProfile = value as "asr" | "master"; }), () => HELP.profileTranscribe),
       textSettingRow("Split after", "transcribe.splitThreshold", "(engine limit)", () => (s.transcribe.splitThreshold === undefined ? "(engine limit)" : String(s.transcribe.splitThreshold)), () => (s.transcribe.splitThreshold === undefined ? "" : String(s.transcribe.splitThreshold)), value => {
         if (value === "") {
@@ -261,7 +311,7 @@ export function createSettingsScreen(host: ScreenHost): Screen {
       }, () => HELP.splitAfter),
       cycleRow("Engine", "enhance.engine", () => ["basic", "deepfilternet", "unise"], () => s.enhance.engine, () => s.enhance.engine, value => writeSettings(draft => { draft.enhance.engine = value as Settings["enhance"]["engine"]; }), () => HELP.engineEnhance, "Enhancement"),
       cycleRow("Profile", "enhance.profile", () => ["asr", "master"], () => s.enhance.profile, () => s.enhance.profile, value => writeSettings(draft => { draft.enhance.profile = value as "asr" | "master"; }), () => HELP.profileEnhance),
-      textSettingRow("Output", "enhance.outputDir", "(next to each file)", () => (s.enhance.outputDir === "" ? "(next to each file)" : s.enhance.outputDir), () => s.enhance.outputDir, value => writeSettings(draft => { draft.enhance.outputDir = value; }), () => HELP.output),
+      textSettingRow("Output", "enhance.outputDir", "(next to each file)", () => (s.enhance.outputDir === "" ? "(next to each file)" : s.enhance.outputDir), () => s.enhance.outputDir, value => writeSettings(draft => { draft.enhance.outputDir = value ? expandHome(value) : ""; }), () => HELP.output),
       toggleSettingRow("Report", "enhance.report", () => s.enhance.report, value => writeSettings(draft => { draft.enhance.report = value; }), () => HELP.report),
       toggleSettingRow("Declick", "enhanceOptions.declick", () => s.enhanceOptions.declick, value => writeSettings(draft => { draft.enhanceOptions.declick = value; }), () => HELP.declick, "Enhancement tuning"),
       toggleSettingRow("Hum notch", "enhanceOptions.humNotch", () => s.enhanceOptions.humNotch, value => writeSettings(draft => { draft.enhanceOptions.humNotch = value; }), () => HELP.humNotch),
@@ -282,7 +332,13 @@ export function createSettingsScreen(host: ScreenHost): Screen {
       { label: "Version", kind: "skip", visible: () => true, display: () => packageVersion, raw: () => packageVersion, apply: () => undefined, cycle: () => undefined, help: () => HELP.version, header: "About" },
       actionRow("Check for updates", () => checkForUpdates(), () => state.update.status !== "checking", () => HELP.version),
       actionRow("Install update", () => installUpdate(), () => state.update.status === "available" && state.update.report?.context === "npm-global", () => HELP.version),
-      { label: "Settings file", kind: "skip", visible: () => true, display: () => truncateStart(settingsPath(), 24), raw: () => settingsPath(), apply: () => undefined, cycle: () => undefined, help: () => HELP.settingsFile },
+      actionRow(
+        "Copy update command",
+        () => host.copyText(updateCommandForContext(state.update.report?.context), "update command"),
+        () => state.update.status === "available" && state.update.report?.context !== "npm-global",
+        () => HELP.version,
+      ),
+      { label: "Settings file", kind: "skip", visible: () => true, display: () => { const { listW } = paneWidths(); return truncateStart(settingsPath(), Math.max(12, listW - (listW < 42 ? 19 : 21))); }, raw: () => settingsPath(), apply: () => undefined, cycle: () => undefined, help: () => HELP.settingsFile },
       actionRow("Open settings folder", () => host.openPath(dirname(settingsPath())), () => true, () => HELP.settingsFile),
       actionRow("Reset all settings", () => resetAll(), () => true, () => HELP.settingsFile),
     ];
@@ -297,7 +353,8 @@ export function createSettingsScreen(host: ScreenHost): Screen {
   }
 
   function focusedRow(): SettingRow | undefined {
-    return rowSpecs()[Math.min(cursor, Math.max(0, rowSpecs().length - 1))]?.setting;
+    const specs = rowSpecs();
+    return specs[Math.min(cursor, Math.max(0, specs.length - 1))]?.setting;
   }
 
   function focusedLabel(): string {
@@ -330,21 +387,44 @@ export function createSettingsScreen(host: ScreenHost): Screen {
     state.update = { status: "checking", report: null };
     render();
     void proc.result.then((result) => {
+      if (result.cancelled) {
+        state.update = { status: "idle", report: null };
+        host.toast("Update check cancelled", "dim");
+        render();
+        host.refreshChrome();
+        return;
+      }
       const report = parseUpdateReport(result.stdout);
       if (!report) {
         state.update = { status: "error", report: null };
-        host.toast("Could not reach the npm registry", "err");
+        host.toast(firstLine(result.stderr) || "Could not reach the npm registry", "err");
       } else {
-        state.update = {
-          status: report.status === "available" ? "available" : report.status === "error" ? "error" : "installed",
-          report,
-        };
-        const toast =
-          report.status === "up-to-date" ? { text: `Up to date (v${report.current})`, tone: "ok" as Tone }
-          : report.status === "newer" ? { text: `This version (v${report.current}) is newer than the published one`, tone: "dim" as Tone }
-          : report.status === "available" ? { text: `Update available: v${report.latest}`, tone: "warn" as Tone }
-          : { text: "Could not reach the npm registry", tone: "err" as Tone };
-        host.toast(toast.text, toast.tone);
+        switch (report.status) {
+          case "up-to-date":
+            state.update = { status: "installed", report };
+            host.toast(`Up to date (v${report.current})`, "ok");
+            break;
+          case "newer":
+            state.update = { status: "installed", report };
+            host.toast(`This version (v${report.current}) is newer than npm`, "dim");
+            break;
+          case "available":
+            state.update = { status: "available", report };
+            host.toast(`Update available: v${report.latest}`, "warn");
+            break;
+          case "manual":
+            state.update = { status: "installed", report };
+            host.toast(firstLine(report.message) || "Manual update required", "warn");
+            break;
+          case "error":
+            state.update = { status: "error", report };
+            host.toast(firstLine(report.message) || "Could not reach the npm registry", "err");
+            break;
+          default:
+            state.update = { status: "installed", report };
+            host.toast(`Up to date (v${report.current})`, "ok");
+            break;
+        }
       }
       render();
       host.refreshChrome();
@@ -362,12 +442,23 @@ export function createSettingsScreen(host: ScreenHost): Screen {
         const proc = host.startJob("update", "Installing the update", buildUpdateInstallArgs(), line => host.pushLog(line));
         if (!proc) return;
         void proc.result.then((result) => {
+          if (result.cancelled) {
+            host.toast("Update cancelled", "dim");
+            render();
+            return;
+          }
           if (result.code === 0) {
-            state.update = { status: "installed", report: state.update.report };
+            const report = state.update.report;
+            state.update = {
+              status: "installed",
+              report: report ? { ...report, current: report.latest || report.current, status: "up-to-date" } : null,
+            };
             host.toast("Updated. Restart media-transcriber to use the new version", "ok");
+            host.refreshChrome();
           } else {
             state.update = { status: "error", report: state.update.report };
-            host.toast("npm install failed", "err");
+            const err = firstLine(result.stderr);
+            host.toast(err ? `npm install failed: ${err}` : "npm install failed", "err");
           }
           render();
         });
@@ -376,16 +467,35 @@ export function createSettingsScreen(host: ScreenHost): Screen {
   }
 
   // --- Rows → specs ------------------------------------------------------------------------
+  function listBottomTitle(specs: readonly SettingsSpec[]): string {
+    let selectableCount = 0;
+    let selectableIndex = 0;
+    for (let i = 0; i < specs.length; i += 1) {
+      if (specs[i]?.skip) continue;
+      selectableCount += 1;
+      if (i <= cursor) selectableIndex = selectableCount;
+    }
+    if (selectableCount === 0) return "";
+    return `${Math.max(1, selectableIndex)}/${selectableCount}`;
+  }
+
   function rowSpecs(): SettingsSpec[] {
     const specs: SettingsSpec[] = [];
+    const custom = new Set(customizedSettingKeys(state.settings));
+    const { listW } = paneWidths();
+    const labelW = listW < 42 ? 14 : 16;
+    const inner = Math.max(20, listW - 2);
     let lastHeader = "";
     for (const row of visibleRows()) {
       if (row.header && row.header !== lastHeader) {
         lastHeader = row.header;
         specs.push({ skip: true, cells: [{ text: row.header, tone: "dim", bold: true }] });
       }
+      const isCustom = Boolean(row.key && custom.has(row.key));
+      const right = isCustom ? { text: "custom", tone: "accent" as const } : undefined;
+      const labelText = truncateEnd(row.label, labelW).padEnd(labelW);
       if (row.kind === "skip") {
-        specs.push({ setting: row, cells: [{ text: row.label.padEnd(16), tone: "dim" }, { text: row.display(), tone: "dim" }] });
+        specs.push({ setting: row, cells: [{ text: labelText, tone: "dim" }, { text: row.display(), tone: "dim" }] });
         continue;
       }
       if (row.kind === "action") {
@@ -396,9 +506,10 @@ export function createSettingsScreen(host: ScreenHost): Screen {
         specs.push({
           setting: row,
           cells: [
-            { text: row.label.padEnd(16), tone: "fg" },
+            { text: labelText, tone: "fg" },
             { text: row.display(), tone: row.raw() === "on" ? "ok" : "dim" },
           ],
+          right,
           activate: () => row.cycle(1),
         });
         continue;
@@ -407,25 +518,29 @@ export function createSettingsScreen(host: ScreenHost): Screen {
         specs.push({
           setting: row,
           cells: [
-            { text: row.label.padEnd(16), tone: "fg" },
+            { text: labelText, tone: "fg" },
             { text: row.display(), tone: row.raw() === "" ? "dim" : "fg" },
           ],
+          right,
           activate: () => openInput(row),
         });
         continue;
       }
       // cycle
+      const rightReserve = isCustom ? 7 : 0;
+      const valueWidth = Math.max(6, Math.min(18, inner - 2 - labelW - 6 - rightReserve));
       specs.push({
         setting: row,
         cells: [
-          { text: row.label.padEnd(16), tone: "fg" },
-          { text: `${SYM.cyclePrev} `, tone: "dim" },
-          { text: truncateEnd(row.display(), 18).padEnd(18), tone: "fg" },
-          { text: ` ${SYM.cycleNext}`, tone: "dim" },
+          { text: labelText, tone: "fg" },
+          { text: SYM.cyclePrev, tone: "dim" },
+          { text: truncateEnd(row.display(), valueWidth).padEnd(valueWidth), tone: "fg" },
+          { text: SYM.cycleNext, tone: "dim" },
         ],
+        right,
         zones: [
-          { x: 16, width: 2, activate: () => row.cycle(-1) },
-          { x: 36, width: 2, activate: () => row.cycle(1) },
+          { x: labelW, width: 3, activate: () => row.cycle(-1) },
+          { x: labelW + 3 + valueWidth, width: 3, activate: () => row.cycle(1) },
         ],
         activate: () => openPicker(row),
       });
@@ -433,16 +548,44 @@ export function createSettingsScreen(host: ScreenHost): Screen {
     return specs;
   }
 
+  function pickerOptionMeta(key: string | undefined, value: string): { description?: string; descriptionTone?: Tone } {
+    const report = state.doctor.report;
+    if (!report) return {};
+    if (key === "transcribe.backend") {
+      const backend = report.backends.find(candidate => candidate.name === value);
+      if (!backend) return {};
+      return backend.available
+        ? { description: `${SYM.ok} ready`, descriptionTone: "ok" }
+        : { description: `${SYM.failed} not installed`, descriptionTone: "err" };
+    }
+    if (key === "enhance.engine" || (key === "transcribe.enhancer" && value !== "none")) {
+      const enhancer = report.enhancers.find(candidate => candidate.name === value);
+      if (!enhancer) return {};
+      if (enhancer.available) return { description: `${SYM.ok} ready`, descriptionTone: "ok" };
+      if (enhancer.requiresUpload) return { description: `${SYM.pending} remote`, descriptionTone: "dim" };
+      return { description: `${SYM.failed} not installed`, descriptionTone: "err" };
+    }
+    return {};
+  }
+
   function openPicker(row: SettingRow): void {
     const values = row.values?.() ?? [];
     host.openOverlay({
       kind: "picker",
       title: row.label,
-      options: values.map(value => ({ label: value === "" ? "(engine default)" : value, value })),
+      selected: row.raw(),
+      options: values.map(value => ({
+        label: value === ""
+          ? "(engine default)"
+          : row.label === "Enhance first" && value === "none"
+            ? "off"
+            : value,
+        value,
+        ...pickerOptionMeta(row.key, value),
+      })),
       onSelect: value => row.apply(value),
     });
   }
-
   function openInput(row: SettingRow): void {
     host.openOverlay({
       kind: "input",
@@ -454,34 +597,33 @@ export function createSettingsScreen(host: ScreenHost): Screen {
   }
 
   // --- Rendering ------------------------------------------------------------------------------
-  function renderHelp(): void {
-    for (const child of [...helpHost.getChildren()]) helpHost.remove(child);
+  function renderHelp(row = focusedRow()): void {
     const palette = p();
-    const row = focusedRow();
-    if (!row) return;
-    const width = Math.max(10, 42 - 2);
-    for (const line of wrap(row.help(), width).slice(0, 5)) {
-      helpHost.add(new TextRenderable(renderer, {
-        content: line,
-        fg: toneColor(palette, "fg"),
-        height: 1,
-        overflow: "hidden",
-        wrapMode: "none",
-      }));
+    const { actionsW } = paneWidths();
+    const width = Math.max(12, actionsW - 2);
+    const specs: Array<{ text: string; tone: Tone }> = [];
+    if (row) {
+      for (const line of wrap(row.help(), width).slice(0, 6)) {
+        specs.push({ text: line, tone: "fg" });
+      }
+      if (row.key) {
+        for (const line of wrap(`CLI: media-transcriber config set ${row.key} <value>`, width)) {
+          specs.push({ text: line, tone: "dim" });
+        }
+      }
     }
-    if (row.key) {
-      helpHost.add(new TextRenderable(renderer, {
-        content: `CLI: media-transcriber config set ${row.key} <value>`,
-        fg: toneColor(palette, "dim"),
-        height: 1,
-        overflow: "hidden",
-        wrapMode: "none",
-      }));
+    for (let i = 0; i < HELP_ROWS; i += 1) {
+      const line = helpLines[i]!;
+      const spec = specs[i];
+      line.content = spec?.text ?? "";
+      line.fg = toneColor(palette, spec?.tone ?? "fg");
+      line.visible = spec !== undefined;
     }
   }
-
   function renderUpdateStatus(): void {
     const palette = p();
+    const { actionsW } = paneWidths();
+    const maxW = Math.max(12, actionsW - 2);
     const report = state.update.report;
     let spec: { text: string; tone: Tone };
     switch (state.update.status) {
@@ -492,35 +634,40 @@ export function createSettingsScreen(host: ScreenHost): Screen {
         spec = { text: `${SYM.warning} Update available: v${report?.latest ?? ""}`, tone: "warn" };
         break;
       case "error":
-        spec = { text: `${SYM.failed} Could not reach the npm registry`, tone: "err" };
+        spec = { text: `${SYM.failed} ${truncateEnd(firstLine(report?.message) || "Could not reach the npm registry", maxW - 2)}`, tone: "err" };
         break;
       case "installed":
         spec = report?.status === "manual"
-          ? { text: truncateEnd((report.message ?? "").split("\n")[0] ?? "", 40), tone: "warn" }
-          : { text: report ? `${SYM.ok} Up to date (v${report.current})` : "", tone: "ok" };
+          ? { text: truncateEnd(firstLine(report.message), maxW), tone: "warn" }
+          : report?.status === "newer"
+            ? { text: `${SYM.ok} v${report.current} (newer than npm)`, tone: "dim" }
+            : { text: report ? `${SYM.ok} Up to date (v${report.current})` : "", tone: "ok" };
         break;
       default:
         spec = { text: "", tone: "dim" };
     }
     updateStatus.content = spec.text;
     updateStatus.fg = toneColor(palette, spec.tone);
+    updateStatus.visible = spec.text.length > 0;
   }
 
   function render(): void {
     const paneHeight = Math.max(6, renderer.height - 2);
+    const { listW, actionsW } = paneWidths();
     listPane.height = paneHeight;
-    listPane.width = Math.max(30, renderer.width - 16 - 44);
+    listPane.width = listW;
     actionsPane.height = paneHeight;
-    actionsPane.width = 44;
+    actionsPane.width = actionsW;
     listHost.height = Math.max(1, paneHeight - 2);
     // cursor indexes the rendered specs (headers included), not visibleRows.
     const specs = rowSpecs();
-    if (cursor >= specs.length) cursor = Math.max(0, specs.length - 1);
-    listView.setRows(specs);
-    listView.setCursor(cursor);
-    renderHelp();
+    cursor = listView.setRows(specs, cursor);
+    listPane.title = fitBorderTitle("Settings", listW);
+    listPane.bottomTitle = fitBorderTitle(listBottomTitle(specs), listW);
+    const focused = specs[cursor]?.setting;
+    renderHelp(focused);
     renderUpdateStatus();
-    actionsPane.title = focusedLabel();
+    actionsPane.title = fitBorderTitle(focused?.label ?? "Settings", actionsW);
     renderer.requestRender();
   }
 
@@ -537,7 +684,8 @@ export function createSettingsScreen(host: ScreenHost): Screen {
   });
 
   function activateRow(index: number): void {
-    const row = rowSpecs()[Math.min(index, Math.max(0, rowSpecs().length - 1))]?.setting;
+    const specs = rowSpecs();
+    const row = specs[Math.min(index, Math.max(0, specs.length - 1))]?.setting;
     if (!row) return;
     if (row.kind === "action") row.apply("");
     else if (row.kind === "toggle") row.cycle(1);
@@ -551,34 +699,8 @@ export function createSettingsScreen(host: ScreenHost): Screen {
   };
 
   function listPaneCommands(): Record<string, () => void> {
-    const move = (delta: number): void => {
-      listView.moveBy(delta);
-      cursor = listView.cursor;
-      render();
-    };
     return {
-      "list.up": () => move(-1),
-      "list.down": () => move(1),
-      "list.pageUp": () => {
-        listView.page(-1);
-        cursor = listView.cursor;
-        render();
-      },
-      "list.pageDown": () => {
-        listView.page(1);
-        cursor = listView.cursor;
-        render();
-      },
-      "list.home": () => {
-        listView.home();
-        cursor = listView.cursor;
-        render();
-      },
-      "list.end": () => {
-        listView.end();
-        cursor = listView.cursor;
-        render();
-      },
+      ...navCommands(listView),
       "settings.previous": () => focusedRow()?.cycle(-1),
       "settings.next": () => focusedRow()?.cycle(1),
       "settings.edit": () => {
@@ -598,12 +720,14 @@ export function createSettingsScreen(host: ScreenHost): Screen {
     mount(hostBox: BoxRenderable): void {
       ctx.register("list", listPane);
       hostBox.add(root);
-      root.add(listPane);
-      root.add(actionsPane);
+      if (listPane.parent !== root) root.add(listPane);
+      if (actionsPane.parent !== root) root.add(actionsPane);
     },
     destroy(): void {
-      root.remove(listPane);
-      root.remove(actionsPane);
+      listView.dispose();
+      ctx.unregister("list");
+      if (listPane.parent === root) root.remove(listPane);
+      if (actionsPane.parent === root) root.remove(actionsPane);
     },
     render: () => {
       render();

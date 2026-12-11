@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { chmod, copyFile, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
-import { Readable, Transform } from "node:stream";
+import { createReadStream, createWriteStream } from "node:fs";
+import { chmod, copyFile, mkdir, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { cacheDirPath, invalidateProbeCache, PROBE_CACHE_KEYS, readProbeCache, writeProbeCache } from "../deps/cache.js";
 import {
@@ -10,9 +10,24 @@ import {
   catalogModel,
   downloadUrl,
   type CatalogModel,
+  type GgufQuant,
   type ModelArtifact,
 } from "./catalog.js";
 import { identifyModelFile, scanModels, sha256OfFile, type FoundModel, type ScanLocation, type ScanResult } from "./scan.js";
+
+const FREE_SPACE_MARGIN_BYTES = 32 * 1024 * 1024;
+const PROGRESS_INTERVAL_MS = 150;
+const PROGRESS_BYTE_STEP = 1024 * 1024;
+
+export interface ModelTransferProgress {
+  model: string;
+  action: "download" | "copy";
+  bytes: number;
+  totalBytes?: number;
+  message?: string;
+}
+
+export type ModelProgressCallback = (progress: ModelTransferProgress) => void;
 
 /** A catalogue model tied to the local file a run uses */
 export interface ResolvedModel {
@@ -52,6 +67,8 @@ export interface ResolveOptions {
   scanResult?: ScanResult;
   /** Places to search instead of the default cache locations */
   locations?: ScanLocation[];
+  /** Progress callback for model downloads */
+  onProgress?: ModelProgressCallback;
 }
 
 /** The quantization a run prefers when several are on disk: the engine maker's recommended default first */
@@ -145,7 +162,7 @@ export interface CopiedModel {
  */
 export async function copyModelToCache(
   modelId: string,
-  options: { source?: string; locations?: ScanLocation[] } = {},
+  options: { source?: string; locations?: ScanLocation[]; onProgress?: ModelProgressCallback } = {},
 ): Promise<CopiedModel> {
   const located = await locateModel(modelId, { explicitPath: options.source, locations: options.locations });
   if (!("path" in located)) {
@@ -168,11 +185,28 @@ export async function copyModelToCache(
     }
 
     await mkdir(dirname(target), { recursive: true });
-    process.stderr.write(`Copying ${located.model.displayName} (${located.quant}) into the own cache…\n`);
+    const onProgress = options.onProgress;
+    if (!onProgress) {
+      process.stderr.write(`Copying ${located.model.displayName} (${located.quant}) into the own cache…\n`);
+    }
     // The copy lands beside the target and replaces it only once it matches the original.
     const partPath = `${target}.part`;
     try {
-      await copyFile(located.path, partPath);
+      if (onProgress) {
+        const totalBytes = located.bytes;
+        const report = createProgressReporter(located.model.id, "copy", totalBytes, onProgress);
+        report(0, true, "Copying to cache");
+        const tracking = new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            report(chunk.length);
+            callback(null, chunk);
+          },
+        });
+        await pipeline(createReadStream(located.path), tracking, createWriteStream(partPath));
+        report(0, true, "Verifying copy");
+      } else {
+        await copyFile(located.path, partPath);
+      }
       // A file on a Windows drive is world-writable as seen from WSL; the copy is not.
       await chmod(partPath, 0o644);
       if ((await sha256OfFile(partPath)) !== original) {
@@ -334,7 +368,8 @@ export async function resolveModel(modelId: string, options: ResolveOptions = {}
   const { model, quant } = located;
   const artifact = model.artifacts.find((candidate) => candidate.quant === quant)!;
   const target = join(cacheDirPath(), "transcribe.cpp", artifact.file);
-  await downloadModel(model, artifact, target);
+  await downloadModel(model, artifact, target, options.onProgress);
+  await invalidateProbeCache(PROBE_CACHE_KEYS.modelsFound);
   return {
     model,
     quant: artifact.quant,
@@ -346,37 +381,275 @@ export async function resolveModel(modelId: string, options: ResolveOptions = {}
 }
 
 /**
+ * Download a specific catalog model (and optional quantization) into the own cache.
+ * Returns immediately if the official artifact already exists with the expected size.
+ */
+export async function downloadCatalogModel(
+  modelId: string,
+  options: { quant?: GgufQuant; onProgress?: ModelProgressCallback } = {},
+): Promise<ResolvedModel> {
+  const model = catalogModel(modelId);
+  if (!model) {
+    throw new Error(`Unknown model '${modelId}'. Supported models: ${CATALOG_MODEL_IDS.join(", ")}`);
+  }
+
+  const quant = options.quant ?? model.defaultQuant;
+  const artifact = model.artifacts.find((candidate) => candidate.quant === quant);
+  if (!artifact) {
+    const available = model.artifacts.map((candidate) => candidate.quant).join(", ");
+    throw new Error(`Quantization '${quant}' is not available for '${model.id}'. Available: ${available}`);
+  }
+
+  const target = join(cacheDirPath(), "transcribe.cpp", artifact.file);
+  const existing = await stat(target).catch(() => null);
+  if (existing && existing.isFile() && existing.size === artifact.bytes) {
+    return {
+      model,
+      quant: artifact.quant,
+      bytes: artifact.bytes,
+      status: "size-match",
+      source: "own cache",
+      path: target,
+    };
+  }
+
+  await downloadModel(model, artifact, target, options.onProgress);
+  await invalidateProbeCache(PROBE_CACHE_KEYS.modelsFound);
+  return {
+    model,
+    quant: artifact.quant,
+    bytes: artifact.bytes,
+    status: "verified",
+    source: "download",
+    path: target,
+  };
+}
+
+/**
+ * Delete any cached artifact files (`.gguf` and `.gguf.part`) for `modelId`
+ * inside the own cache directory and clear the saved pointer if it pointed there.
+ */
+export async function removeCachedModel(
+  modelId: string,
+): Promise<{ model: string; removed: string[]; bytesFreed: number; pointerCleared: boolean }> {
+  const model = catalogModel(modelId);
+  if (!model) {
+    throw new Error(`Unknown model '${modelId}'. Supported models: ${CATALOG_MODEL_IDS.join(", ")}`);
+  }
+
+  const ownCacheDir = resolve(join(cacheDirPath(), "transcribe.cpp"));
+  const removed: string[] = [];
+  let bytesFreed = 0;
+
+  for (const artifact of model.artifacts) {
+    for (const candidate of [
+      join(ownCacheDir, artifact.file),
+      join(ownCacheDir, `${artifact.file}.part`),
+    ]) {
+      const info = await stat(candidate).catch(() => null);
+      if (info && info.isFile()) {
+        await rm(candidate, { force: true });
+        removed.push(candidate);
+        bytesFreed += info.size;
+      }
+    }
+  }
+
+  let pointerCleared = false;
+  const pointers = await readModelPointers();
+  const savedPointer = pointers[model.id];
+  if (savedPointer) {
+    const resolvedPointer = resolve(savedPointer);
+    const rel = relative(ownCacheDir, resolvedPointer);
+    const insideOwnCache =
+      rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+    if (insideOwnCache) {
+      if (!removed.includes(resolvedPointer)) {
+        const info = await stat(resolvedPointer).catch(() => null);
+        if (info && info.isFile()) {
+          await rm(resolvedPointer, { force: true });
+          removed.push(resolvedPointer);
+          bytesFreed += info.size;
+        }
+      }
+      pointerCleared = await deleteModelPointer(model.id);
+    }
+  }
+
+  if (removed.length > 0 || pointerCleared) {
+    await invalidateProbeCache(PROBE_CACHE_KEYS.modelsFound);
+  }
+
+  return { model: model.id, removed, bytesFreed, pointerCleared };
+}
+
+function createProgressReporter(
+  modelId: string,
+  action: "download" | "copy",
+  totalBytes: number,
+  onProgress?: ModelProgressCallback,
+  initialBytes = 0,
+): (deltaBytes: number, force?: boolean, message?: string) => void {
+  let bytes = initialBytes;
+  let lastEmitTime = 0;
+  let lastEmitBytes = initialBytes;
+
+  return (deltaBytes: number, force = false, message?: string) => {
+    bytes += deltaBytes;
+    if (!onProgress) return;
+    if (force && deltaBytes === 0 && !message && lastEmitTime > 0 && bytes === lastEmitBytes) {
+      return;
+    }
+    const now = Date.now();
+    if (
+      force ||
+      now - lastEmitTime >= PROGRESS_INTERVAL_MS ||
+      bytes - lastEmitBytes >= PROGRESS_BYTE_STEP
+    ) {
+      lastEmitTime = now;
+      lastEmitBytes = bytes;
+      onProgress({
+        model: modelId,
+        action,
+        bytes,
+        totalBytes,
+        ...(message ? { message } : {}),
+      });
+    }
+  };
+}
+
+async function ensureFreeSpace(dir: string, requiredBytes: number): Promise<void> {
+  let availableBytes: number;
+  try {
+    const fsStats = await statfs(dir);
+    availableBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
+  } catch {
+    return;
+  }
+  if (!Number.isFinite(availableBytes) || availableBytes < 0) return;
+  if (availableBytes < requiredBytes) {
+    const neededGb = (requiredBytes / 1024 ** 3).toFixed(2);
+    const availableGb = (availableBytes / 1024 ** 3).toFixed(2);
+    throw new Error(
+      `Not enough free disk space in ${dir}: need ${neededGb} GB, only ${availableGb} GB available.`,
+    );
+  }
+}
+
+/**
  * Fetch an official artifact into the own cache. The body lands in a `.part`
  * file that replaces the target only once its SHA-256 equals the published
  * digest, so an interrupted or corrupted download is never mistaken for a model.
+ * Partial `.part` files are resumed via HTTP Range when supported.
  */
-async function downloadModel(model: CatalogModel, artifact: ModelArtifact, target: string): Promise<void> {
+async function downloadModel(
+  model: CatalogModel,
+  artifact: ModelArtifact,
+  target: string,
+  onProgress?: ModelProgressCallback,
+): Promise<void> {
   const url = downloadUrl(model, artifact);
   await mkdir(dirname(target), { recursive: true });
-  process.stderr.write(`Downloading ${model.displayName} (${artifact.quant}) from huggingface.co…\n`);
 
-  const response = await fetch(url);
+  const partPath = `${target}.part`;
+  let existingBytes = 0;
+  const partStat = await stat(partPath).catch(() => null);
+  if (partStat && partStat.isFile()) {
+    if (partStat.size === artifact.bytes) {
+      if ((await sha256OfFile(partPath)) === artifact.sha256) {
+        await rename(partPath, target);
+        onProgress?.({
+          model: model.id,
+          action: "download",
+          bytes: artifact.bytes,
+          totalBytes: artifact.bytes,
+        });
+        return;
+      }
+      await rm(partPath, { force: true });
+    } else if (partStat.size > 0 && partStat.size < artifact.bytes) {
+      existingBytes = partStat.size;
+    } else {
+      await rm(partPath, { force: true });
+    }
+  }
+
+  const remainingBytes = Math.max(0, artifact.bytes - existingBytes);
+  await ensureFreeSpace(dirname(target), remainingBytes + FREE_SPACE_MARGIN_BYTES);
+
+  if (!onProgress) {
+    process.stderr.write(
+      existingBytes > 0
+        ? `Resuming ${model.displayName} (${artifact.quant}) from huggingface.co…\n`
+        : `Downloading ${model.displayName} (${artifact.quant}) from huggingface.co…\n`,
+    );
+  }
+
+  let response = await fetch(
+    url,
+    existingBytes > 0 ? { headers: { Range: `bytes=${existingBytes}-` } } : undefined,
+  );
+  if (existingBytes > 0 && response.status === 416) {
+    await rm(partPath, { force: true });
+    existingBytes = 0;
+    response = await fetch(url);
+  }
   if (!response.ok || !response.body) {
     throw new Error(`Failed to download ${artifact.file}: HTTP ${response.status} ${response.statusText}`);
   }
 
-  const hash = createHash("sha256");
-  const digesting = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      hash.update(chunk);
-      callback(null, chunk);
-    },
-  });
-  const partPath = `${target}.part`;
+  const resuming = existingBytes > 0 && response.status === 206;
+  if (existingBytes > 0 && !resuming) {
+    existingBytes = 0;
+  }
+
+  const report = createProgressReporter(
+    model.id,
+    "download",
+    artifact.bytes,
+    onProgress,
+    existingBytes,
+  );
+  report(0, true, resuming ? "Resuming download" : "Starting download");
+
+  const hash = resuming ? null : createHash("sha256");
+  let checksumError = false;
   try {
-    await pipeline(Readable.fromWeb(response.body as ReadableStream<Uint8Array>), digesting, createWriteStream(partPath));
-    const digest = hash.digest("hex");
+    const handle = await open(partPath, resuming ? "a" : "w");
+    try {
+      for await (const rawChunk of response.body as AsyncIterable<Uint8Array>) {
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        let offset = 0;
+        while (offset < chunk.length) {
+          const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
+          if (bytesWritten <= 0) {
+            throw new Error("Short write while saving model download");
+          }
+          offset += bytesWritten;
+        }
+        hash?.update(chunk);
+        report(chunk.length);
+      }
+    } finally {
+      await handle.close();
+    }
+    report(0, true);
+    const digest = hash ? hash.digest("hex") : await sha256OfFile(partPath);
     if (digest !== artifact.sha256) {
+      checksumError = true;
       throw new Error(`SHA-256 mismatch (got ${digest}, expected ${artifact.sha256})`);
     }
     await rename(partPath, target);
   } catch (error) {
-    await rm(partPath, { force: true });
+    if (checksumError) {
+      await rm(partPath, { force: true });
+    } else {
+      const partial = await stat(partPath).catch(() => null);
+      if (!partial || !partial.isFile() || partial.size <= 0 || partial.size >= artifact.bytes) {
+        await rm(partPath, { force: true });
+      }
+    }
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to download ${artifact.file} from ${url}: ${reason}`);
   }

@@ -1,12 +1,24 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CATALOG_MODEL_IDS, catalogModel, identifyGguf } from "./catalog.js";
 import { parseGgufHeader, readGgufHeader } from "./gguf.js";
 import { scanModels, type ScanLocation } from "./scan.js";
-import { copyModelToCache, locateModel, pickModel, readModelPointers, saveModelPointer } from "./resolve.js";
+import {
+  copyModelToCache,
+  downloadCatalogModel,
+  locateModel,
+  pickModel,
+  readModelPointers,
+  removeCachedModel,
+  saveModelPointer,
+  type ModelTransferProgress,
+} from "./resolve.js";
 import type { FoundModel } from "./scan.js";
 
 const STRING = 8;
@@ -417,5 +429,244 @@ describe("deep scan", () => {
       ["parakeet-ultra", "deep scan", join(nested, "parakeet-ultra-Q8_0.gguf")],
     ]);
     expect(scan.others.map((other) => other.label)).toEqual(["whisper-large.pt"]);
+  });
+
+  it("scans explicit paths even when deep is false", async () => {
+    const custom = join(root, "custom-models");
+    await mkdir(custom, { recursive: true });
+    const file = join(custom, "parakeet-ultra-Q8_0.gguf");
+    await writeFile(file, modelHeader("parakeet", "Parakeet Ultra"));
+
+    const scan = await scanModels({ deep: false, paths: [custom], locations: [] });
+    expect(scan.models.map((found) => [found.model.id, found.path])).toEqual([
+      ["parakeet-ultra", file],
+    ]);
+  });
+});
+
+describe("removeCachedModel, copy progress, and downloadCatalogModel", () => {
+  let root: string;
+  let previousCacheDir: string | undefined;
+  let server: Server | null = null;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "media-transcriber-dl-"));
+    previousCacheDir = process.env["MEDIA_TRANSCRIBER_CACHE_DIR"];
+    process.env["MEDIA_TRANSCRIBER_CACHE_DIR"] = join(root, "cache");
+  });
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    if (server) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      server.closeAllConnections();
+      server.close(() => resolve());
+      await promise;
+      server = null;
+    }
+    if (previousCacheDir === undefined) delete process.env["MEDIA_TRANSCRIBER_CACHE_DIR"];
+    else process.env["MEDIA_TRANSCRIBER_CACHE_DIR"] = previousCacheDir;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("removes cached artifacts and partial files, clearing only pointers inside own cache", async () => {
+    const ownCache = join(root, "cache", "transcribe.cpp");
+    await mkdir(ownCache, { recursive: true });
+
+    const q8 = join(ownCache, "parakeet-ultra-Q8_0.gguf");
+    const q4Part = join(ownCache, "parakeet-ultra-Q4_K_M.gguf.part");
+    const unrelated = join(ownCache, "cohere-transcribe-2.0-Q8_0.gguf");
+    await writeFile(q8, Buffer.alloc(120, 1));
+    await writeFile(q4Part, Buffer.alloc(40, 2));
+    await writeFile(unrelated, Buffer.alloc(64, 3));
+    await saveModelPointer("parakeet-ultra", q8);
+
+    const result = await removeCachedModel("parakeet-ultra");
+    expect(result.model).toBe("parakeet-ultra");
+    expect(result.bytesFreed).toBe(160);
+    expect(result.pointerCleared).toBe(true);
+    expect(result.removed.sort()).toEqual([q4Part, q8].sort());
+    expect(existsSync(q8)).toBe(false);
+    expect(existsSync(q4Part)).toBe(false);
+    expect(existsSync(unrelated)).toBe(true);
+    expect((await readModelPointers())["parakeet-ultra"]).toBeUndefined();
+
+    // Pointer outside own cache is preserved.
+    const external = join(root, "external", "parakeet-ultra-Q8_0.gguf");
+    await mkdir(join(root, "external"), { recursive: true });
+    await writeFile(external, modelHeader("parakeet", "Parakeet Ultra"));
+    await saveModelPointer("parakeet-ultra", external);
+    const second = await removeCachedModel("parakeet-ultra");
+    expect(second.removed).toEqual([]);
+    expect(second.pointerCleared).toBe(false);
+    expect((await readModelPointers())["parakeet-ultra"]).toBe(external);
+  });
+
+  it("streams copyModelToCache with progress updates and no raw stderr output", async () => {
+    const srcDir = join(root, "src");
+    await mkdir(srcDir, { recursive: true });
+    const src = join(srcDir, "parakeet-ultra-Q8_0.gguf");
+    const payload = Buffer.concat([modelHeader("parakeet", "Parakeet Ultra"), Buffer.alloc(16384, 7)]);
+    await writeFile(src, payload);
+
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const events: ModelTransferProgress[] = [];
+    try {
+      const copied = await copyModelToCache("parakeet-ultra", {
+        source: src,
+        onProgress: (p) => events.push(p),
+      });
+      expect(copied.copied).toBe(true);
+      expect(stderrSpy).not.toHaveBeenCalled();
+      expect(events.length).toBeGreaterThanOrEqual(2);
+      expect(events[0]).toMatchObject({ model: "parakeet-ultra", action: "copy", bytes: 0, totalBytes: payload.length });
+      expect(events[events.length - 1]).toMatchObject({
+        model: "parakeet-ultra",
+        action: "copy",
+        bytes: payload.length,
+        totalBytes: payload.length,
+      });
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it("downloads a catalog model with progress, supports HTTP Range resume, and skips redownload when cached", async () => {
+    const model = catalogModel("cohere-transcribe-2.0-nano")!;
+    const artifact = model.artifacts.find((a) => a.quant === "Q4_K_M")!;
+    const originalBytes = artifact.bytes;
+    const originalSha = artifact.sha256;
+
+    const body = Buffer.concat([
+      modelHeader("cohere_v2", "Cohere Transcribe 2.0 nano", 15),
+      Buffer.from("x".repeat(4096)),
+    ]);
+    const sha256 = createHash("sha256").update(body).digest("hex");
+    artifact.bytes = body.length;
+    artifact.sha256 = sha256;
+
+    let requests = 0;
+    let rangeHeaderSeen: string | undefined;
+    let simulateMidStreamDrop = true;
+
+    const realFetch = globalThis.fetch;
+    server = createServer((req, res) => {
+      requests += 1;
+      rangeHeaderSeen = typeof req.headers.range === "string" ? req.headers.range : undefined;
+      let start = 0;
+      if (rangeHeaderSeen) {
+        const match = /^bytes=(\d+)-$/.exec(rangeHeaderSeen);
+        if (match) {
+          start = Number(match[1]);
+          res.writeHead(206, {
+            "Content-Range": `bytes ${start}-${body.length - 1}/${body.length}`,
+            "Content-Length": String(body.length - start),
+          });
+        }
+      } else {
+        res.writeHead(200, { "Content-Length": String(body.length) });
+      }
+      res.end(body.subarray(start));
+    });
+
+    try {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      server.listen(0, "127.0.0.1", () => resolve());
+      await promise;
+      const { port } = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${port}`;
+      vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
+        if (simulateMidStreamDrop) {
+          simulateMidStreamDrop = false;
+          let sent = false;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (!sent) {
+                sent = true;
+                controller.enqueue(body.subarray(0, 1024));
+              } else {
+                controller.error(new Error("connection reset"));
+              }
+            },
+          });
+          return Promise.resolve(new Response(stream, { status: 200 }));
+        }
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        return realFetch(url.replace("https://huggingface.co", baseUrl), init);
+      });
+
+      // 1. Simulated interrupted download leaves partial .part file.
+      await expect(
+        downloadCatalogModel("cohere-transcribe-2.0-nano", { quant: "Q4_K_M", onProgress: () => {} }),
+      ).rejects.toThrow(/Failed to download/);
+      const partPath = join(root, "cache", "transcribe.cpp", `${artifact.file}.part`);
+      expect(existsSync(partPath)).toBe(true);
+      expect((await stat(partPath)).size).toBe(1024);
+
+      // 2. Retry resumes via HTTP Range: bytes=1024- and completes with valid SHA-256.
+      const events: ModelTransferProgress[] = [];
+      const resolved = await downloadCatalogModel("cohere-transcribe-2.0-nano", {
+        quant: "Q4_K_M",
+        onProgress: (p) => events.push(p),
+      });
+      expect(rangeHeaderSeen).toBe("bytes=1024-");
+      expect(resolved).toMatchObject({
+        quant: "Q4_K_M",
+        bytes: body.length,
+        status: "verified",
+        source: "download",
+      });
+      expect(existsSync(partPath)).toBe(false);
+      expect(await readFile(resolved.path)).toEqual(body);
+      expect(events[0]).toMatchObject({ action: "download", bytes: 1024, totalBytes: body.length });
+      expect(events[events.length - 1]).toMatchObject({ action: "download", bytes: body.length, totalBytes: body.length });
+
+      // 3. Subsequent call returns cached copy without another HTTP request.
+      const requestsBefore = requests;
+      const cached = await downloadCatalogModel("cohere-transcribe-2.0-nano", { quant: "Q4_K_M" });
+      expect(requests).toBe(requestsBefore);
+      expect(cached).toMatchObject({ status: "size-match", source: "own cache", path: resolved.path });
+    } finally {
+      artifact.bytes = originalBytes;
+      artifact.sha256 = originalSha;
+    }
+  });
+
+  it("removes .part and throws on SHA-256 checksum mismatch", async () => {
+    const model = catalogModel("cohere-transcribe-2.0-nano")!;
+    const artifact = model.artifacts.find((a) => a.quant === "Q4_K_M")!;
+    const originalBytes = artifact.bytes;
+    const originalSha = artifact.sha256;
+
+    const body = Buffer.from("corrupted-payload");
+    artifact.bytes = body.length;
+    artifact.sha256 = "0".repeat(64);
+
+    const realFetch = globalThis.fetch;
+    server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Length": String(body.length) });
+      res.end(body);
+    });
+
+    try {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      server.listen(0, "127.0.0.1", () => resolve());
+      await promise;
+      const { port } = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${port}`;
+      vi.stubGlobal("fetch", (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        return realFetch(url.replace("https://huggingface.co", baseUrl), init);
+      });
+
+      await expect(
+        downloadCatalogModel("cohere-transcribe-2.0-nano", { quant: "Q4_K_M", onProgress: () => {} }),
+      ).rejects.toThrow(/SHA-256 mismatch/);
+      const partPath = join(root, "cache", "transcribe.cpp", `${artifact.file}.part`);
+      expect(existsSync(partPath)).toBe(false);
+    } finally {
+      artifact.bytes = originalBytes;
+      artifact.sha256 = originalSha;
+    }
   });
 });

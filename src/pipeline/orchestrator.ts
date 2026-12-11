@@ -1,6 +1,6 @@
-import { readdir, cp, rm, mkdir } from "node:fs/promises";
+import { readdir, cp, rm, rmdir, mkdir } from "node:fs/promises";
 import { existsSync, statSync } from "node:fs";
-import { join, extname, basename } from "node:path";
+import { join, extname, basename, dirname, relative, resolve, isAbsolute, sep } from "node:path";
 import { defaultConfig, type Config } from "../config/schema.js";
 import type { TranscriptionBackend } from "../backends/types.js";
 import type {
@@ -57,13 +57,66 @@ export function effectiveSplitThreshold(
   return backendLimit === undefined ? wanted : Math.min(wanted, backendLimit);
 }
 
+let runSequence = 0;
+
+export async function createRunTempFolder(baseTempFolder: string): Promise<string> {
+  runSequence += 1;
+  const runTempFolder = join(baseTempFolder, `run-${process.pid}-${Date.now()}-${runSequence}`);
+  await mkdir(runTempFolder, { recursive: true });
+  return runTempFolder;
+}
+
+export async function cleanupRunTemp(
+  runTempFolder: string,
+  baseTempFolder: string,
+  keepIntermediateFiles = false,
+): Promise<void> {
+  if (keepIntermediateFiles) return;
+  if (existsSync(runTempFolder)) {
+    await rm(runTempFolder, { recursive: true, force: true });
+  }
+  await rmdir(baseTempFolder).catch(() => {});
+}
+
 /**
- * Discover supported audio/video files in a directory (recursive).
+ * Resolve the output directory for a given input file, mirroring any relative
+ * subdirectory beneath `inputRoot` so nested files with identical basenames
+ * never overwrite each other. Top-level and single-file runs return `outputRoot`.
  */
-export async function findInputFiles(inputFolder: string): Promise<string[]> {
+export function resolveOutputDirForFile(
+  inputFile: string,
+  inputRoot: string,
+  outputRoot: string,
+): string {
+  const resolvedFile = resolve(inputFile);
+  const resolvedRoot = resolve(inputRoot);
+  if (resolvedFile === resolvedRoot) {
+    return outputRoot;
+  }
+  const relDir = relative(resolvedRoot, dirname(resolvedFile));
+  if (!relDir || relDir === "." || relDir === ".." || relDir.startsWith(`..${sep}`) || isAbsolute(relDir)) {
+    return outputRoot;
+  }
+  return join(outputRoot, relDir);
+}
+
+/**
+ * Discover supported audio/video files in a directory (recursive), skipping
+ * any directories listed in `excludeDirs`.
+ */
+export async function findInputFiles(
+  inputFolder: string,
+  excludeDirs?: string[],
+): Promise<string[]> {
   if (!existsSync(inputFolder)) {
     return [];
   }
+
+  const excluded = new Set(
+    (excludeDirs ?? [])
+      .filter((dir) => dir.length > 0)
+      .map((dir) => resolve(dir)),
+  );
 
   const files: string[] = [];
 
@@ -72,6 +125,9 @@ export async function findInputFiles(inputFolder: string): Promise<string[]> {
     for (const entry of entries) {
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
+        if (excluded.has(resolve(fullPath))) {
+          continue;
+        }
         await walk(fullPath);
       } else {
         const ext = extname(entry.name).toLowerCase();
@@ -96,13 +152,14 @@ async function processFile(
   fileNum: number,
   totalFiles: number,
   onProgress: ProgressCallback,
+  runTempFolder: string,
+  outputFolder: string,
 ): Promise<FileResult> {
   const baseName = basename(filePath, extname(filePath));
-  const tempFolder = config.tempFolder;
-  const outputFolder = config.outputFolder;
+  const filePrefix = `f${fileNum}_${baseName}`;
+  const tempFolder = join(runTempFolder, filePrefix);
 
   onProgress({ event: "file_start", file: filePath, fileNumber: fileNum, totalFiles });
-
   let durationSeconds = 0;
   let enhancementReport: EnhancementReport | undefined;
 
@@ -169,7 +226,7 @@ async function processFile(
         step: "split",
         message: `${reasons} -> ${numParts} parts`,
       });
-      audioFiles = await splitAudio(mp3File, numParts, tempFolder, baseName);
+      audioFiles = await splitAudio(mp3File, numParts, tempFolder, filePrefix);
       onProgress({
         event: "step_complete",
         file: filePath,
@@ -198,8 +255,8 @@ async function processFile(
       const reports: EnhancementReport[] = [];
       for (let i = 0; i < audioFiles.length; i++) {
         const partBase = audioFiles.length > 1
-          ? `${baseName}_part${String(i + 1).padStart(2, "0")}`
-          : `${baseName}`;
+          ? `${filePrefix}_part${String(i + 1).padStart(2, "0")}`
+          : filePrefix;
         const result = await runEnhancement({
           inputFile: audioFiles[i]!,
           outputFolder: tempFolder,
@@ -216,12 +273,14 @@ async function processFile(
           },
           outputExt: ".mp3",
           onProgress: (percent, message) => {
+            const clamped = Math.max(0, Math.min(100, percent));
             onProgress({
               event: "step_progress",
               file: filePath,
               step: "enhance",
               current: i + 1,
               total: audioFiles.length,
+              fraction: Math.min(1, (i + clamped / 100) / audioFiles.length),
               message: message ?? `${percent}%`,
             });
           },
@@ -256,7 +315,7 @@ async function processFile(
     for (let i = 0; i < audioFiles.length; i++) {
       const audioFile = audioFiles[i]!;
       const partNum = i + 1;
-      const partDir = join(tempFolder, `${baseName}_part${String(partNum).padStart(2, "0")}`);
+      const partDir = join(tempFolder, `${filePrefix}_part${String(partNum).padStart(2, "0")}`);
 
       onProgress({
         event: "step_progress",
@@ -264,6 +323,7 @@ async function processFile(
         step: "transcribe",
         current: partNum,
         total: audioFiles.length,
+        fraction: i / audioFiles.length,
         message: basename(audioFile),
       });
 
@@ -274,13 +334,15 @@ async function processFile(
         outputDir: partDir,
         outputFormats: config.outputFormats,
         onProgress: ({ fraction }) => {
+          const clamped = Math.max(0, Math.min(1, fraction));
           onProgress({
             event: "step_progress",
             file: filePath,
             step: "transcribe",
             current: partNum,
             total: audioFiles.length,
-            message: `${basename(audioFile)} · ${Math.round(fraction * 100)}%`,
+            fraction: Math.min(1, (i + clamped) / audioFiles.length),
+            message: `${basename(audioFile)} · ${Math.round(clamped * 100)}%`,
           });
         },
       });
@@ -383,28 +445,39 @@ export async function runPipeline(
 ): Promise<BatchResult> {
   const startTime = Date.now();
 
-  // Discover input files
-  const inputFiles = await findInputFiles(config.inputFolder);
+  const inputFiles = await findInputFiles(config.inputFolder, [
+    config.outputFolder,
+    config.tempFolder,
+  ]);
 
   onProgress({ event: "batch_start", totalFiles: inputFiles.length });
 
-  // Process each file
   const results: FileResult[] = [];
-  for (let i = 0; i < inputFiles.length; i++) {
-    const result = await processFile(
-      inputFiles[i]!,
-      config,
-      backend,
-      i + 1,
-      inputFiles.length,
-      onProgress,
-    );
-    results.push(result);
-  }
-
-  // Cleanup temp files
-  if (!config.keepIntermediateFiles && existsSync(config.tempFolder)) {
-    await rm(config.tempFolder, { recursive: true, force: true });
+  if (inputFiles.length > 0) {
+    const runTempFolder = await createRunTempFolder(config.tempFolder);
+    try {
+      for (let i = 0; i < inputFiles.length; i++) {
+        const inputFile = inputFiles[i]!;
+        const fileOutputFolder = resolveOutputDirForFile(
+          inputFile,
+          config.inputFolder,
+          config.outputFolder,
+        );
+        const result = await processFile(
+          inputFile,
+          config,
+          backend,
+          i + 1,
+          inputFiles.length,
+          onProgress,
+          runTempFolder,
+          fileOutputFolder,
+        );
+        results.push(result);
+      }
+    } finally {
+      await cleanupRunTemp(runTempFolder, config.tempFolder, config.keepIntermediateFiles);
+    }
   }
 
   const elapsed = Date.now() - startTime;
@@ -432,12 +505,19 @@ export async function runSingleFile(
   backend: TranscriptionBackend,
   onProgress: ProgressCallback = () => {},
 ): Promise<FileResult> {
-  const result = await processFile(filePath, config, backend, 1, 1, onProgress);
-
-  // Cleanup temp files
-  if (!config.keepIntermediateFiles && existsSync(config.tempFolder)) {
-    await rm(config.tempFolder, { recursive: true, force: true });
+  const runTempFolder = await createRunTempFolder(config.tempFolder);
+  try {
+    return await processFile(
+      filePath,
+      config,
+      backend,
+      1,
+      1,
+      onProgress,
+      runTempFolder,
+      config.outputFolder,
+    );
+  } finally {
+    await cleanupRunTemp(runTempFolder, config.tempFolder, config.keepIntermediateFiles);
   }
-
-  return result;
 }

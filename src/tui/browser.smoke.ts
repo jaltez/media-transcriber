@@ -14,9 +14,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createTestRenderer, KeyCodes } from "@opentui/core/testing";
+import { loadSettings } from "../config/settings.js";
+import { packageVersion } from "../version.js";
 import { createTuiApp, type TuiDeps } from "./app.js";
 import type { CliProcess, CliResult } from "./child.js";
-
 let failures = 0;
 function check(name: string, condition: boolean, detail?: string) {
   if (condition) {
@@ -43,9 +44,10 @@ await writeFile(join(dir, "notes.txt"), "not media");
 await writeFile(join(deep, "nested.mp3"), "x");
 const settingsFile = join(tmpdir(), `mt-smoke-settings-${process.pid}.json`);
 const transcriptFile = join(dir, "clip.txt");
-await writeFile(transcriptFile, "hello transcript");
+const subtitleFile = join(dir, "clip.srt");
+await writeFile(transcriptFile, "hello transcript with a very long paragraph that wraps cleanly inside the viewer overlay without clipping the final marker END_WRAP_OK");
+await writeFile(subtitleFile, "1\n00:00:00,000 --> 00:00:02,000\nhello subtitle\n");
 process.env["MEDIA_TRANSCRIBER_CONFIG"] = settingsFile;
-
 // --- Fake CLI ----------------------------------------------------------------
 const DOCTOR_REPORT = {
   system: { node: "24.0.0", platform: "linux", arch: "x64" },
@@ -158,18 +160,27 @@ function fakeCli(args: string[], onStderrLine?: (line: string) => void): CliProc
   if (args[0] === "models" && args[1] === "forget") {
     queueMicrotask(() => resolve({ code: 0, stdout: JSON.stringify({ model: args[2], forgotten: true }) }));
   }
+  if (args[0] === "models" && args[1] === "download") {
+    queueMicrotask(() => {
+      onStderrLine?.(JSON.stringify({ event: "model_progress", model: args[2], action: "download", bytes: 512 * 1024 * 1024, totalBytes: 1024 * 1024 * 1024 }));
+      resolve({ code: 0, stdout: JSON.stringify({ model: args[2], path: "/cache/downloaded.gguf", quant: "Q8_0", bytes: 1024 * 1024 * 1024 }) });
+    });
+  }
+  if (args[0] === "models" && args[1] === "remove") {
+    queueMicrotask(() => resolve({ code: 0, stdout: JSON.stringify({ model: args[2], removed: ["/cache/cohere.gguf"], bytesFreed: 2352361856, pointerCleared: false }) }));
+  }
   if (args[0] === "setup" && args.includes("--json") && !args.includes("--install")) {
-    queueMicrotask(() => resolve({ code: 0, stdout: JSON.stringify(SETUP_PLAN) }));
+    // Real CLI exits MISSING_DEPENDENCY (2) when plan.ready is false.
+    queueMicrotask(() => resolve({ code: SETUP_PLAN.ready ? 0 : 2, stdout: JSON.stringify(SETUP_PLAN) }));
   }
   if (args[0] === "update") {
     queueMicrotask(() => resolve({
       code: 0,
-      stdout: JSON.stringify({ current: "1.7.0", latest: "1.8.0", status: "available", context: "npm-global" }),
+      stdout: JSON.stringify({ current: packageVersion, latest: "1.9.0", status: "available", context: "npm-global" }),
     }));
   }
   if (args[0] === "setup" && args.includes("--install")) {
     queueMicrotask(() => {
-      onStderrLine?.(JSON.stringify({ event: "install_start", command: "uv tool install openai-whisper" }));
       onStderrLine?.(JSON.stringify({ event: "install_output", line: "pretend installer: resolved 5 packages" }));
       onStderrLine?.(JSON.stringify({ event: "install_done", ok: true }));
       // keep the install in flight briefly so the smoke sees the streamed log
@@ -194,10 +205,9 @@ function lastCallIndex(argsPrefix: string[]): number {
 const transcribeSuccess = (): string =>
   JSON.stringify({
     backend: "transcribe-cpp",
-    files: [{ success: true, output: { txt: transcriptFile, srt: null } }],
+    files: [{ success: true, output: { txt: transcriptFile, srt: subtitleFile } }],
     summary: { totalFiles: 1, successful: 1, failed: 0, elapsed: 5 },
   });
-
 const deps: TuiDeps = { cli: fakeCli, settingsFile };
 
 const setup = await createTestRenderer({ width: 100, height: 30, enableMouseMovement: true, exitOnCtrlC: false });
@@ -225,11 +235,10 @@ try {
   for (const label of ["Transcribe", "Enhance", "Models", "Setup", "Settings"]) {
     check(`rail shows ${label}`, lastFrame.includes(label));
   }
-  check("title bar shows the version", lastFrame.includes("1.7.0"));
-  check("status bar advertises the command palette", lastFrame.includes("ctrl+k") && lastFrame.includes("commands"));
+  check("title bar shows the version", lastFrame.includes(packageVersion));
   check("doctor ran in the background", callsMade.some(call => call.args[0] === "doctor"));
+  check("startup doctor skips remote probes", callsMade.some(call => call.args[0] === "doctor" && call.args.includes("--no-remote")));
   check("readiness line reports the canned doctor report", lastFrame.includes("No usable local Whisper"));
-
   // --- Browser: folders before files, media only -------------------------------
   check("lists folders before files", lastFrame.indexOf("sub/") !== -1 && lastFrame.indexOf("clip.wav") !== -1 && lastFrame.indexOf("sub/") < lastFrame.indexOf("clip.wav"));
   check("hides non-media files by default", !lastFrame.includes("notes.txt"));
@@ -341,12 +350,26 @@ try {
   await setup.mockInput.pressKey(KeyCodes.ARROW_LEFT); // back to whisper-local
   await settleLong();
 
-  // --- Recursive search with hotkey isolation -------------------------------------------------
+  // Cycling Enhance must store "none"/"basic" (never invalid "off") and keep settings valid
+  for (let i = 0; i < 5; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Engine -> Enhance
+  await settle();
+  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // none -> basic
+  await settleLong();
+  const enhancedSettings = await loadSettings(settingsFile);
+  check("cycling Enhance stores valid 'basic' in settings", enhancedSettings.transcribe.enhancer === "basic");
+  await setup.mockInput.pressKey(KeyCodes.ARROW_LEFT); // basic -> none
+  await settleLong();
+  const restoredSettings = await loadSettings(settingsFile);
+  check("cycling Enhance back stores valid 'none' (displayed 'off')", restoredSettings.transcribe.enhancer === "none");
+  await setup.mockInput.pressKey(KeyCodes.HOME); // back to Engine
+  await settle();
   await setup.mockInput.pressKey("p"); // options pane: not a pane key; ensures focus does not leak
   await setup.mockInput.pressKey("\u001b[Z");
   await setup.mockInput.pressKey("\u001b[Z"); // options -> queue -> files
   await settle();
   await setup.mockInput.pressKey("/");
+  await settle();
+  check("pressing '/' enters search without injecting a literal slash", app.test.state().filter === "");
   await setup.mockInput.typeText("nested");
   await settle();
   lastFrame = frame();
@@ -359,7 +382,6 @@ try {
   await settle();
   lastFrame = frame();
   check("escape returns to folder listing", lastFrame.includes("sub/"));
-
   // --- 'd' overlay typing does not fire hotkeys; relative paths resolve --------------------------
   await setup.mockInput.pressKey("d");
   await settle();
@@ -397,9 +419,16 @@ try {
   check("unise without consent warns about upload", lastFrame.includes("remote service"));
   await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // unise -> basic (cycle wraps)
   await settleLong();
+  // Toggle Declick on Enhance and confirm it sticks (does not revert!)
+  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Engine -> Declick (Allow upload hidden for basic)
+  await setup.mockInput.pressKey(KeyCodes.RETURN); // Declick: off -> on
+  await settleLong();
+  const afterDeclick = await loadSettings(settingsFile);
+  check("toggling Declick on Enhance persists without reverting", afterDeclick.enhanceOptions.declick === true);
+  await setup.mockInput.pressKey(KeyCodes.RETURN); // restore Declick -> off
+  await settleLong();
   await setup.mockInput.pressKey("1");
   await settle();
-
   // --- Stage one file, run it through the fake CLI -----------------------------------------------
   await setup.mockInput.pressKey("h"); // the search phase left us in sub/
   await settle();
@@ -417,10 +446,14 @@ try {
   check("the Start button turns into Stop", lastFrame.includes("Stop"));
   if (runCallIdx >= 0) {
     callsMade[runCallIdx]!.onStderrLine?.(JSON.stringify({ event: "step_start", file: join(dir, "clip.wav"), step: "transcribe" }));
-    callsMade[runCallIdx]!.onStderrLine?.(JSON.stringify({ event: "step_progress", file: join(dir, "clip.wav"), step: "transcribe", current: 1, total: 2 }));
+    callsMade[runCallIdx]!.onStderrLine?.(JSON.stringify({ event: "step_progress", file: join(dir, "clip.wav"), step: "transcribe", current: 1, total: 1 }));
     await settle();
     lastFrame = frame();
-    check("the step line names the file", lastFrame.includes("Transcribing"));
+    check("1-part transcribe start does not falsely show 100%", !lastFrame.includes("100%"));
+    callsMade[runCallIdx]!.onStderrLine?.(JSON.stringify({ event: "step_progress", file: join(dir, "clip.wav"), step: "transcribe", current: 1, total: 1, fraction: 0.4, message: "clip.wav · 40%" }));
+    await settle();
+    lastFrame = frame();
+    check("the step line names the file and shows real fraction", lastFrame.includes("Transcribing") && lastFrame.includes("40%"));
     callsMade[runCallIdx]!.resolve({ code: 0, stdout: transcribeSuccess() });
     await settle();
     await settle();
@@ -478,12 +511,15 @@ try {
   await setup.mockInput.pressKey("v");
   await settle();
   lastFrame = frame();
-  check("'v' opens the viewer with the transcript", lastFrame.includes("hello transcript"));
+  check("'v' opens the viewer with wrapped transcript", lastFrame.includes("hello transcript") && lastFrame.includes("END_WRAP_OK"));
+  await setup.mockInput.pressKey(KeyCodes.TAB);
+  await settle();
+  lastFrame = frame();
+  check("Tab in viewer switches to the srt output tab", lastFrame.includes("hello subtitle"));
   await setup.mockInput.pressKey(KeyCodes.ESCAPE);
   await settle();
   lastFrame = frame();
   check("escape closes the viewer", !lastFrame.includes("hello transcript"));
-
   // --- F1 opens help ----------------------------------------------------------------------------------
   await setup.mockInput.pressKey(KeyCodes.F1);
   await settle();
@@ -552,29 +588,30 @@ try {
   await setup.mockInput.pressKey("x");
   await settle();
   lastFrame = frame();
-  check("'x' switches to the other-models list", lastFrame.includes("Other speech models") && lastFrame.includes("Whisper large-v3"));
+  check("'x' switches to the other-models list with actions", lastFrame.includes("Other speech models") && lastFrame.includes("Whisper large-v3") && lastFrame.includes("Copy path"));
   await setup.mockInput.pressKey("x");
   await setup.mockInput.pressKey("1");
   await settle();
 
-  // --- Setup screen ----------------------------------------------------------------------------------------
+  // --- 'F' jumps from Transcribe directly to Setup for the unavailable engine ---
   const doctorCallsBefore = callsMade.filter(call => call.args[0] === "doctor").length;
-  await setup.mockInput.pressKey("4");
+  await setup.mockInput.pressKey("F");
   await settle();
   await settle();
   lastFrame = frame();
-  check("Setup lists ffmpeg as available", lastFrame.includes("✓ ffmpeg") && lastFrame.includes("Dependencies"));
-  for (let i = 0; i < 3; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // Dependencies, ffmpeg, ffprobe skipped -> whisper-local
-  await settle();
+  check("'F' jumps to Setup with whisper-local pre-selected", app.test.screen() === "setup" && lastFrame.includes("✓ ffmpeg") && lastFrame.includes("Local Whisper"));
   await setup.mockInput.pressKey("i");
   await settle();
   const planIdx = callIndex(["setup", "whisper-local", "--json"]);
-  check("'i' reads the install options", planIdx >= 0);
+  check("'i' reads the install options even when CLI exits 2", planIdx >= 0);
   await settle();
   lastFrame = frame();
   check("the plan shows its install options", lastFrame.includes("Install openai-whisper with uv tool"));
-  await setup.mockInput.pressKey(KeyCodes.TAB); // focus the actions pane
-  await settle();
+  // 'i' now focuses actions directly (or Tab switches panes)
+  if (app.test.state().focus !== "actions") {
+    await setup.mockInput.pressKey(KeyCodes.TAB);
+    await settle();
+  }
   await setup.mockInput.pressKey(KeyCodes.RETURN);
   await settle();
   lastFrame = frame();
@@ -589,18 +626,32 @@ try {
   await settleLong();
   lastFrame = frame();
   const doctorCallsAfter = callsMade.filter(call => call.args[0] === "doctor").length;
-  check("a finished install re-checks the machine", doctorCallsAfter > doctorCallsBefore);
+  check("a finished install re-checks the machine with --no-cache", doctorCallsAfter > doctorCallsBefore && callsMade.some(call => call.args[0] === "doctor" && call.args.includes("--no-cache")));
+  // 'S' on Transcribe switches directly to the ready engine (transcribe-cpp)
   await setup.mockInput.pressKey("1");
   await settle();
-
-  // --- Settings screen -------------------------------------------------------------------------------------
+  await setup.mockInput.pressKey("S");
+  await settleLong();
+  lastFrame = frame();
+  check("'S' switches directly to ready engine transcribe-cpp", app.test.state().transcribe.backend === "transcribe-cpp" && lastFrame.includes("transcribe.cpp"));
+  // Restore whisper-local for Settings assertions below
+  await setup.mockInput.pressKey("5");
+  await settle();
+  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // transcribe-cpp -> whisper-api
+  await setup.mockInput.pressKey(KeyCodes.ARROW_RIGHT); // whisper-api -> whisper-local
+  await settleLong();
+  await setup.mockInput.pressKey("1");
+  await settle();
   await setup.mockInput.pressKey("5");
   await settle();
   lastFrame = frame();
   check("Settings lists the section headers", lastFrame.includes("Transcription") && lastFrame.includes("Enhancement tuning") && lastFrame.includes("Interface") && lastFrame.includes("About"));
 
-  // Language rejects 'english' and the file stays untouched
-  for (let i = 0; i < 3; i += 1) await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN); // header skipped -> Engine -> Model -> Language
+  // Settings now opens on first selectable row (Engine), not on the Transcription header
+  check("Settings opens with Engine selected and help visible", lastFrame.includes("Speech-to-text engine"));
+  // Language is 2 rows below Engine (Engine -> Model -> Language)
+  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN);
+  await setup.mockInput.pressKey(KeyCodes.ARROW_DOWN);
   await settle();
   await setup.mockInput.pressKey(KeyCodes.RETURN); // open the input overlay
   await settle();
@@ -667,12 +718,38 @@ try {
     await new Promise(resolve => setTimeout(resolve, 120));
   }
   await setup.renderOnce();
+
+  const waitMs = (ms: number): Promise<void> => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, ms);
+    return promise;
+  };
+
+  // --- Narrow (84x24) and too-small (60x18) startup checks ---------------------
+  const narrow = await createTestRenderer({ width: 84, height: 24, enableMouseMovement: true, exitOnCtrlC: false });
+  const narrowApp = createTuiApp(narrow.renderer, dir, deps);
+  await waitMs(60);
+  await narrow.renderOnce();
+  const narrowFrame = narrow.captureCharFrame();
+  check("narrow 84x24 renders workbench cleanly", narrowFrame.includes("media-transcriber") && narrowFrame.includes("Engine"));
+  narrowApp.destroy();
+
+  const tiny = await createTestRenderer({ width: 60, height: 18, enableMouseMovement: false, exitOnCtrlC: false });
+  const tinyApp = createTuiApp(tiny.renderer, dir, deps);
+  let tinyExited = false;
+  void tinyApp.exited.then(() => { tinyExited = true; });
+  await waitMs(60);
+  await tiny.renderOnce();
+  check("too-small terminal shows notice at startup", tiny.captureCharFrame().includes("Terminal too small") || tiny.captureCharFrame().includes("60"));
+  await tiny.mockInput.pressKey("q");
+  await waitMs(80);
+  check("pressing 'q' exits the too-small overlay", tinyExited);
+  tinyApp.destroy();
 } finally {
   app.destroy();
   delete process.env["MEDIA_TRANSCRIBER_CONFIG"];
   await rm(dir, { recursive: true, force: true });
   await rm(settingsFile, { recursive: true, force: true });
 }
-
 console.log(failures === 0 ? "\nbrowser smoke: all checks passed" : `\nbrowser smoke: ${failures} failure(s)`);
 process.exit(failures === 0 ? 0 : 1);

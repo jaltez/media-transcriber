@@ -5,34 +5,129 @@ import {
   parseSetupInstallEvent,
   parseSetupPlan,
   type InstallChoiceJson,
+  type SetupPlanJson,
 } from "../pure/reports.js";
+import { BACKEND_IDS, type BackendId } from "../../types/index.js";
+import { truncateEnd } from "../pure/args.js";
 import { SYM, toneColor, type Tone } from "../theme.js";
-import { ListView, makePane, type RowSpec } from "../widgets.js";
+import { fitBorderTitle, ListView, makePane, navCommands, type RowSpec } from "../widgets.js";
 import type { Screen, ScreenHost } from "../app.js";
-
 /**
  * The Setup screen: what is installed on this machine, what is missing, and
  * the install options for the missing pieces. Installs run as child CLI
  * calls (`setup <target> --install <id> --json`) with their output streamed
  * into the log; sudo options are only ever offered as copyable commands.
  */
+function isBackendId(value: string): value is BackendId {
+  return (BACKEND_IDS as readonly string[]).includes(value);
+}
 
 type Selection =
   | { kind: "dependency"; name: "ffmpeg" | "ffprobe" }
   | { kind: "backend"; name: string }
   | { kind: "enhancer"; name: string };
+function firstLine(text?: string): string {
+  if (!text) return "";
+  return text.split(/\r?\n/).map(line => line.trim()).find(line => line.length > 0) ?? "";
+}
+
+function lastNonEmpty(lines: readonly string[]): string {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i]?.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+function wrapText(text: string, width: number): string[] {
+  if (width <= 0) return [text];
+  const out: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const words = rawLine.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) continue;
+    let current = "";
+    for (const word of words) {
+      if (current.length === 0) {
+        current = word;
+      } else if (current.length + 1 + word.length <= width) {
+        current += ` ${word}`;
+      } else {
+        out.push(current);
+        current = word;
+      }
+    }
+    if (current) out.push(current);
+  }
+  return out;
+}
+
+function dedupedOptions(plan: SetupPlanJson): InstallChoiceJson[] {
+  const seen = new Set<string>();
+  const out: InstallChoiceJson[] = [];
+  for (const option of [...plan.ffmpeg.options, ...plan.tool.options]) {
+    const key = `${option.id}\0${option.display}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(option);
+  }
+  return out;
+}
+
+function dedupedManualCommands(plan: SetupPlanJson): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const command of [...plan.ffmpeg.manualCommands, ...plan.tool.manualCommands]) {
+    if (seen.has(command)) continue;
+    seen.add(command);
+    out.push(command);
+  }
+  return out;
+}
+
+function planNotes(plan: SetupPlanJson): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const raw = [
+    ...(plan.tool.info ?? []),
+    ...(plan.tool.note ? [plan.tool.note] : []),
+    ...(plan.ffmpeg.info ?? []),
+    ...(plan.ffmpeg.note ? [plan.ffmpeg.note] : []),
+  ];
+  for (const item of raw) {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
 
 export function createSetupScreen(host: ScreenHost): Screen {
   const { state, ctx } = host;
   const renderer = ctx.renderer;
   const p = () => ctx.palette();
 
+  function paneWidths(): { listW: number; actionsW: number } {
+    const railW = renderer.width < 96 ? 14 : 16;
+    const avail = Math.max(50, renderer.width - railW);
+    const actionsW = avail >= 84 ? 42 : Math.min(40, Math.max(30, Math.floor(avail * 0.46)));
+    const listW = Math.max(24, avail - actionsW);
+    return { listW, actionsW };
+  }
+
+  let suppressListFocus = false;
   const root = new BoxRenderable(renderer, { flexDirection: "row", flexGrow: 1 });
   const listPane = makePane(ctx, {
     id: "list",
-    title: () => "This machine",
-    bottomTitle: () => listBottomTitle(),
-    onMouseDown: () => host.focus("list"),
+    title: () => fitBorderTitle("This machine", paneWidths().listW),
+    bottomTitle: () => fitBorderTitle(listBottomTitle(), paneWidths().listW),
+    onMouseDown: () => {
+      if (suppressListFocus) {
+        suppressListFocus = false;
+        return;
+      }
+      host.focus("list");
+    },
     flexDirection: "column",
     flexGrow: 1,
     flexShrink: 1,
@@ -43,20 +138,17 @@ export function createSetupScreen(host: ScreenHost): Screen {
 
   const actionsPane = makePane(ctx, {
     id: "actions",
-    title: () => selectionName(),
+    title: () => fitBorderTitle(actionsPaneTitle(), paneWidths().actionsW),
     onMouseDown: () => host.focus("actions"),
     flexDirection: "column",
-    width: 44,
+    width: 42,
     flexShrink: 0,
-    minWidth: 44,
+    minWidth: 30,
   });
-  const infoHost = new BoxRenderable(renderer, { flexDirection: "column" });
+  const infoHost = new BoxRenderable(renderer, { flexDirection: "column", flexShrink: 0 });
   const actionsListHost = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
   actionsPane.add(infoHost);
   actionsPane.add(actionsListHost);
-
-  root.add(listPane);
-  root.add(actionsPane);
 
   const INFO_ROWS = 8;
   const infoLines: TextRenderable[] = [];
@@ -68,15 +160,77 @@ export function createSetupScreen(host: ScreenHost): Screen {
 
   let listCursor = 0;
   let actionsCursor = 0;
+  let verifyingInstall = false;
+
+  function targetForSelection(selection = selectedSelection()): string {
+    if (!selection) return "";
+    return selection.kind === "dependency" ? "ffmpeg" : selection.name;
+  }
+
+  function isInstalling(): boolean {
+    return state.job?.kind === "install" && state.install.status === "loading";
+  }
+
+  function syncPlanWithSelection(): void {
+    if (isInstalling()) return;
+    const currentTarget = targetForSelection();
+    if (state.install.target && state.install.target !== currentTarget) {
+      state.install = { target: "", plan: null, status: "idle", log: [] };
+      actionsCursor = 0;
+    }
+  }
+
+  function clearInstallPlan(): void {
+    state.install = { target: "", plan: null, status: "idle", log: [] };
+    actionsCursor = 0;
+    host.focus("list");
+    render();
+  }
+
+  function handleEscape(): void {
+    if (state.install.plan !== null && !isInstalling()) {
+      clearInstallPlan();
+      return;
+    }
+    if (state.focus !== "list") {
+      host.focus("list");
+    }
+  }
+
+  function openSelected(): void {
+    const selection = selectedSelection();
+    if (!selection) return;
+    if (!isInstallTargetAvailable()) {
+      const target = targetForSelection(selection);
+      if (state.install.plan && state.install.target === target) {
+        host.focus("actions");
+      } else if (target) {
+        void loadPlan(target);
+      }
+    } else {
+      host.focus("actions");
+    }
+  }
 
   const listView = new ListView(ctx, {
     id: "setup-list",
     box: listHost,
     visible: () => Math.max(3, renderer.height - 4),
-    onActivate: () => render(),
-    onFocusRequest: () => host.focus("list"),
+    onActivate: (index) => {
+      listCursor = index;
+      syncPlanWithSelection();
+      openSelected();
+      if (state.focus === "actions") {
+        suppressListFocus = true;
+        queueMicrotask(() => { suppressListFocus = false; });
+      }
+    },
+    onFocusRequest: () => {
+      if (!suppressListFocus) host.focus("list");
+    },
     onCursorChange: (index) => {
       listCursor = index;
+      syncPlanWithSelection();
       render();
     },
   });
@@ -88,6 +242,8 @@ export function createSetupScreen(host: ScreenHost): Screen {
     onFocusRequest: () => host.focus("actions"),
     onCursorChange: (index) => {
       actionsCursor = index;
+      renderInfo();
+      renderer.requestRender();
     },
   });
 
@@ -194,25 +350,49 @@ export function createSetupScreen(host: ScreenHost): Screen {
     return report?.enhancers.find(candidate => candidate.name === selection.name)?.displayName ?? selection.name;
   }
 
+  function actionsPaneTitle(): string {
+    if (state.install.plan) {
+      return `Install ${state.install.plan.target.displayName || state.install.target}`;
+    }
+    if (state.install.status === "loading" && state.install.target) {
+      return `Install ${state.install.target}`;
+    }
+    return selectionName();
+  }
+
+  function applySetupTarget(): void {
+    const target = state.setupTarget;
+    if (!target || !state.doctor.report) return;
+    const rows = machineRows();
+    const index = rows.findIndex(row => row.selection?.name === target);
+    if (index >= 0) {
+      listCursor = index;
+      syncPlanWithSelection();
+    }
+    state.setupTarget = undefined;
+  }
+
   function listRowSpecs(): RowSpec[] {
+    const { listW } = paneWidths();
+    const nameW = Math.min(24, Math.max(14, Math.floor(listW * 0.45)));
     return machineRows().map(row => {
       if (row.skip) {
         return { skip: true, cells: [{ text: row.name ?? "", tone: "dim", bold: true }] };
       }
       const cells = [
         { text: row.glyph ?? " ", tone: (row.glyphTone ?? "dim") as Tone },
-        { text: (row.name ?? "").slice(0, 30).padEnd(30), tone: "fg" as const },
+        { text: truncateEnd(row.name ?? "", nameW).padEnd(nameW), tone: "fg" as const },
         { text: row.detail ?? "", tone: (row.detailTone ?? "dim") as Tone },
       ];
       return {
         cells,
         right: row.defaultMark ? { text: `${SYM.on} default`, tone: "accent" } : undefined,
-        activate: () => render(),
       };
     });
   }
 
   function listBottomTitle(): string {
+    if (state.doctor.status === "running") return "checking…";
     if (state.doctor.checkedAt > 0) {
       return `checked ${new Date(state.doctor.checkedAt).toLocaleTimeString()} · r checks again`;
     }
@@ -304,65 +484,63 @@ export function createSetupScreen(host: ScreenHost): Screen {
     const rows: ActionRow[] = [];
     const plan = state.install.plan;
 
-    if (state.job?.kind === "install" && state.install.status === "loading" || (state.job?.kind === "install" && plan !== null && state.install.status === "loading")) {
+    if (isInstalling()) {
       rows.push({ label: `${SYM.stop} Stop`, key: "c", danger: true, run: () => host.cancelJob() });
       return rows;
     }
 
     if (plan) {
-      for (const option of [...plan.ffmpeg.options, ...plan.tool.options]) {
+      for (const option of dedupedOptions(plan)) {
         rows.push({
           label: option.label,
-          key: "return",
-          warnSuffix: option.needsTerminal ? "needs a terminal" : undefined,
+          key: "↵",
+          warnSuffix: option.needsTerminal ? "sudo" : undefined,
           run: () => chooseInstallOption(option),
         });
       }
-      rows.push({
-        label: "Copy a command",
-        key: "y",
-        run: () => copyManualCommand(),
-      });
+      if (dedupedManualCommands(plan).length > 0) {
+        rows.push({
+          label: "Copy a command",
+          key: "y",
+          run: () => copyManualCommand(),
+        });
+      }
       rows.push({
         label: "Back",
-        key: "escape",
-        run: () => {
-          state.install = { ...state.install, plan: null, status: "idle" };
-          render();
-        },
+        key: "esc",
+        run: () => clearInstallPlan(),
       });
-      return rows;
     }
 
-    rows.push({ label: "Re-check", key: "r", run: () => host.refreshDoctor() });
+    rows.push({ label: "Re-check", key: "r", run: () => host.refreshDoctor({ noCache: true }) });
 
     const backend = selectedBackendRow();
-    if (backend && backend.available && state.settings.transcribe.backend !== backend.name) {
+    if (backend && backend.available && isBackendId(backend.name) && state.settings.transcribe.backend !== backend.name) {
+      const backendId: BackendId = backend.name;
       rows.push({
         label: "Make default engine",
         key: "d",
         run: () => {
-          const previous = state.settings.transcribe.backend;
           host.updateSettings(draft => {
-            draft.transcribe.backend = backend.name;
+            draft.transcribe.backend = backendId;
             const supported = backend.supportedModels ?? [];
             if (!supported.includes(draft.transcribe.model)) draft.transcribe.model = "";
           });
-          void previous;
           host.toast(`${backend.displayName} is now the default engine`, "ok");
           render();
         },
       });
     }
 
-    if (!isInstallTargetAvailable()) {
-      const selection = selectedSelection();
-      const target = selection?.kind === "dependency" ? "ffmpeg" : selection ? selection.name : "";
-      rows.push({
-        label: "Install…",
-        key: "i",
-        run: () => void loadPlan(target),
-      });
+    if (!plan && !isInstallTargetAvailable()) {
+      const target = targetForSelection();
+      if (target) {
+        rows.push({
+          label: "Install…",
+          key: "i",
+          run: () => void loadPlan(target),
+        });
+      }
     }
     return rows;
   }
@@ -370,14 +548,18 @@ export function createSetupScreen(host: ScreenHost): Screen {
   function actionRowSpecs(): RowSpec[] {
     return actionRows().map(row => {
       if (row.danger) {
-        return { cells: [{ text: row.label, tone: "err" }], activate: row.run };
+        return {
+          cells: [{ text: row.label, tone: "err" }],
+          right: { text: row.key, tone: "dim" },
+          activate: row.run,
+        };
       }
       return {
-        cells: [
-          { text: row.label.padEnd(28), tone: "fg" },
-          { text: row.key, tone: "dim" },
-          ...(row.warnSuffix ? [{ text: row.warnSuffix, tone: "warn" as const }] : []),
-        ],
+        cells: [{ text: row.label, tone: "fg" }],
+        right: {
+          text: row.warnSuffix ? `${row.warnSuffix} ${row.key}` : row.key,
+          tone: row.warnSuffix ? "warn" : "dim",
+        },
         activate: row.run,
       };
     });
@@ -389,25 +571,39 @@ export function createSetupScreen(host: ScreenHost): Screen {
 
   // --- Install flow --------------------------------------------------------------------------
   async function loadPlan(target: string): Promise<void> {
+    if (!target) return;
     const proc = host.startJob("install", "Reading install options", buildSetupPlanArgs(target));
     if (!proc) return;
     state.install = { target, plan: null, status: "loading", log: [] };
     render();
     const result = await proc.result;
     if (state.install.target !== target) return;
+    if (result.cancelled) {
+      state.install = { target: "", plan: null, status: "idle", log: [] };
+      host.toast("Cancelled", "dim");
+      render();
+      return;
+    }
     const plan = parseSetupPlan(result.stdout);
-    if (result.code === 0 && plan) {
+    if (plan) {
       state.install = { ...state.install, plan, status: "ready" };
+      actionsCursor = 0;
+      host.focus("actions");
     } else {
       state.install = { ...state.install, plan: null, status: "error" };
-      host.toast(`Could not read the install options for ${target}`, "err");
+      const err = firstLine(result.stderr);
+      host.toast(
+        err ? `Could not read install options for ${target}: ${err}` : `Could not read the install options for ${target}`,
+        "err",
+      );
     }
     render();
   }
 
   function chooseInstallOption(option: InstallChoiceJson): void {
     if (option.needsTerminal) {
-      host.toast("It asks for a password; run it in a terminal", "warn");
+      host.copyText(option.display, "install command");
+      host.toast("Copied sudo command — run it in a terminal, then press r", "warn");
       return;
     }
     host.openOverlay({
@@ -422,6 +618,8 @@ export function createSetupScreen(host: ScreenHost): Screen {
 
   async function runInstall(option: InstallChoiceJson): Promise<void> {
     const target = state.install.target;
+    verifyingInstall = false;
+    let doneError: string | undefined;
     state.install = { ...state.install, log: [], status: "loading" };
     render();
     const proc = host.startJob("install", option.display, buildSetupInstallArgs(target, option.id), (line) => {
@@ -430,13 +628,24 @@ export function createSetupScreen(host: ScreenHost): Screen {
       if (event.event === "install_output") {
         state.install = { ...state.install, log: [...state.install.log, event.line].slice(-200) };
         render();
-      }
-      if (event.event === "install_done" && !event.ok) {
-        host.toast(event.message ?? "The installer failed", "err");
+      } else if (event.event === "install_done") {
+        if (event.ok) {
+          verifyingInstall = true;
+          render();
+        } else {
+          doneError = event.message;
+        }
       }
     });
     if (!proc) return;
     const result = await proc.result;
+    verifyingInstall = false;
+    if (result.cancelled) {
+      state.install = { ...state.install, status: state.install.plan ? "ready" : "idle", log: [] };
+      host.toast("Install cancelled", "dim");
+      render();
+      return;
+    }
     let ok = false;
     let message: string | undefined;
     try {
@@ -449,10 +658,11 @@ export function createSetupScreen(host: ScreenHost): Screen {
     if (ok) {
       host.toast("Installed. Checking this machine again…", "ok");
       state.install = { target: "", plan: null, status: "idle", log: [] };
-      host.refreshDoctor();
+      host.refreshDoctor({ noCache: true });
     } else {
       state.install = { ...state.install, status: "error" };
-      host.toast(message ?? "The installer failed", "err");
+      const detail = message || doneError || lastNonEmpty(state.install.log) || firstLine(result.stderr);
+      host.toast(detail || "The installer failed", "err");
     }
     render();
   }
@@ -461,17 +671,29 @@ export function createSetupScreen(host: ScreenHost): Screen {
     const load = async (): Promise<void> => {
       let plan = state.install.plan;
       if (!plan) {
-        const selection = selectedSelection();
-        const target = selection?.kind === "dependency" ? "ffmpeg" : selection ? selection.name : "";
+        const target = targetForSelection();
+        if (!target) return;
         const proc = host.startJob("install", "Reading install options", buildSetupPlanArgs(target));
         if (!proc) return;
         const result = await proc.result;
+        if (result.cancelled) {
+          host.toast("Cancelled", "dim");
+          return;
+        }
         plan = parseSetupPlan(result.stdout);
-        if (!plan) return;
-        state.install = { ...state.install, plan, status: "ready" };
+        if (!plan) {
+          const err = firstLine(result.stderr);
+          host.toast(err || `Could not read the install options for ${target}`, "err");
+          return;
+        }
+        state.install = { target, plan, status: "ready", log: [] };
+        render();
       }
-      const commands = [...plan.ffmpeg.manualCommands, ...plan.tool.manualCommands];
-      if (commands.length === 0) return;
+      const commands = dedupedManualCommands(plan);
+      if (commands.length === 0) {
+        host.toast("No manual commands for this item", "dim");
+        return;
+      }
       host.openOverlay({
         kind: "picker",
         title: "Copy a command",
@@ -485,30 +707,49 @@ export function createSetupScreen(host: ScreenHost): Screen {
   // --- Rendering ------------------------------------------------------------------------------
   function renderInfo(): void {
     const palette = p();
+    const { actionsW } = paneWidths();
+    const infoWidth = Math.max(16, actionsW - 2);
     const lines: Array<{ text: string; tone: Tone }> = [];
-    const plan = state.install.plan;
-    const installing = state.job?.kind === "install" && state.install.status === "loading" && state.install.log.length > 0;
+    const pushWrapped = (text: string, tone: Tone): void => {
+      for (const wrapped of wrapText(text, infoWidth)) lines.push({ text: wrapped, tone });
+    };
 
-    if (installing) {
-      lines.push({ text: `${state.job?.label ?? "Installing"}`, tone: "warn" });
-      for (const line of state.install.log.slice(-14)) lines.push({ text: line, tone: "dim" });
+    const plan = state.install.plan;
+    if (isInstalling()) {
+      const header = verifyingInstall ? "Verifying install…" : (state.job?.label ?? "Installing…");
+      lines.push({ text: truncateEnd(header, infoWidth), tone: "warn" });
+      for (const line of state.install.log.slice(-(INFO_ROWS - 1))) {
+        lines.push({ text: line, tone: "dim" });
+      }
     } else if (state.install.status === "error" && !state.install.plan) {
-      lines.push({ text: `${SYM.failed} Could not read the install options for ${state.install.target}`, tone: "err" });
-      lines.push(...detailForSelection());
+      pushWrapped(`${SYM.failed} Could not read the install options for ${state.install.target}`, "err");
+      for (const item of detailForSelection()) pushWrapped(item.text, item.tone);
     } else if (plan) {
-      const options = [...plan.ffmpeg.options, ...plan.tool.options];
+      const options = dedupedOptions(plan);
+      const manual = dedupedManualCommands(plan);
+      const notes = planNotes(plan);
       const selectedOption = options[Math.min(Math.max(0, actionsCursor), Math.max(0, options.length - 1))];
       if (options.length === 0) {
-        lines.push({ text: "No installer is available on this machine. Run one of these yourself:", tone: "warn" });
-        for (const command of [...plan.ffmpeg.manualCommands, ...plan.tool.manualCommands].slice(0, 6)) {
-          lines.push({ text: command, tone: "dim" });
+        if (notes.length > 0) {
+          for (const note of notes) pushWrapped(note, "fg");
+          for (const command of manual.slice(0, 4)) pushWrapped(command, "dim");
+        } else if (manual.length > 0) {
+          pushWrapped("No installer is available on this machine. Run one of these yourself:", "warn");
+          for (const command of manual.slice(0, 6)) pushWrapped(command, "dim");
+        } else {
+          pushWrapped("No installer options are available for this item.", "dim");
         }
-      } else if (selectedOption) {
-        lines.push({ text: selectedOption.display, tone: "dim" });
-        if (selectedOption.needsTerminal) lines.push({ text: "needs a terminal for a password prompt", tone: "warn" });
+      } else {
+        if (selectedOption) {
+          pushWrapped(selectedOption.display, "dim");
+          if (selectedOption.needsTerminal) {
+            pushWrapped("Press Enter to copy this sudo command for your terminal.", "warn");
+          }
+        }
+        for (const note of notes) pushWrapped(note, "dim");
       }
     } else {
-      lines.push(...detailForSelection());
+      for (const item of detailForSelection()) pushWrapped(item.text, item.tone);
     }
 
     for (let i = 0; i < INFO_ROWS; i += 1) {
@@ -521,52 +762,30 @@ export function createSetupScreen(host: ScreenHost): Screen {
   }
 
   function render(): void {
+    applySetupTarget();
     const paneHeight = Math.max(6, renderer.height - 2);
-    const listWidth = Math.max(30, renderer.width - 16 - 44);
+    const { listW, actionsW } = paneWidths();
     listPane.height = paneHeight;
-    listPane.width = listWidth;
+    listPane.width = listW;
+    listPane.title = fitBorderTitle("This machine", listW);
+    listPane.bottomTitle = fitBorderTitle(listBottomTitle(), listW);
     actionsPane.height = paneHeight;
-    actionsPane.width = 44;
+    actionsPane.width = actionsW;
     listHost.height = Math.max(1, paneHeight - 2);
     const rows = listRowSpecs();
-    listView.setRows(rows);
-    listView.setCursor(listCursor);
+    listCursor = listView.setRows(rows, listCursor);
+    syncPlanWithSelection();
+    actionsPane.title = fitBorderTitle(actionsPaneTitle(), actionsW);
     renderInfo();
-    actionsView.setRows(actionRowSpecs());
-    actionsView.setCursor(Math.min(actionsCursor, Math.max(0, actionRows().length - 1)));
+    actionsCursor = actionsView.setRows(actionRowSpecs(), actionsCursor);
     renderer.requestRender();
   }
 
   function listPaneCommands(): Record<string, () => void> {
-    const move = (delta: number): void => {
-      listView.moveBy(delta);
-      listCursor = listView.cursor;
-      render();
-    };
     return {
-      "list.up": () => move(-1),
-      "list.down": () => move(1),
-      "list.pageUp": () => {
-        listView.page(-1);
-        listCursor = listView.cursor;
-        render();
-      },
-      "list.pageDown": () => {
-        listView.page(1);
-        listCursor = listView.cursor;
-        render();
-      },
-      "list.home": () => {
-        listView.home();
-        listCursor = listView.cursor;
-        render();
-      },
-      "list.end": () => {
-        listView.end();
-        listCursor = listView.cursor;
-        render();
-      },
-      "setup.recheck": () => host.refreshDoctor(),
+      ...navCommands(listView),
+      "setup.open": () => openSelected(),
+      "setup.recheck": () => host.refreshDoctor({ noCache: true }),
       "setup.install": () => {
         const row = actionRows().find(candidate => candidate.key === "i");
         row?.run();
@@ -576,41 +795,16 @@ export function createSetupScreen(host: ScreenHost): Screen {
         row?.run();
       },
       "setup.copyCommand": () => copyManualCommand(),
+      "app.escape": () => handleEscape(),
     };
   }
 
   function actionsPaneCommands(): Record<string, () => void> {
-    const move = (delta: number): void => {
-      actionsView.moveBy(delta);
-      actionsCursor = actionsView.cursor;
-      render();
-    };
     return {
-      "list.up": () => move(-1),
-      "list.down": () => move(1),
-      "list.pageUp": () => {
-        actionsView.page(-1);
-        actionsCursor = actionsView.cursor;
-        render();
-      },
-      "list.pageDown": () => {
-        actionsView.page(1);
-        actionsCursor = actionsView.cursor;
-        render();
-      },
-      "list.home": () => {
-        actionsView.home();
-        actionsCursor = actionsView.cursor;
-        render();
-      },
-      "list.end": () => {
-        actionsView.end();
-        actionsCursor = actionsView.cursor;
-        render();
-      },
+      ...navCommands(actionsView),
       "actions.run": () => runAction(actionsCursor),
       "job.cancel": () => host.cancelJob(),
-      "app.escape": () => host.focus("list"),
+      "app.escape": () => handleEscape(),
     };
   }
 
@@ -621,19 +815,29 @@ export function createSetupScreen(host: ScreenHost): Screen {
       ctx.register("list", listPane);
       ctx.register("actions", actionsPane);
       hostBox.add(root);
-      root.add(listPane);
-      root.add(actionsPane);
+      if (listPane.parent !== root) root.add(listPane);
+      if (actionsPane.parent !== root) root.add(actionsPane);
     },
     destroy(): void {
-      root.remove(listPane);
-      root.remove(actionsPane);
+      listView.dispose();
+      actionsView.dispose();
+      ctx.unregister("list");
+      ctx.unregister("actions");
+      if (listPane.parent === root) root.remove(listPane);
+      if (actionsPane.parent === root) root.remove(actionsPane);
+      if (state.install.status === "idle" || state.install.status === "ready") {
+        state.install = { target: "", plan: null, status: "idle", log: [] };
+      }
     },
     render: () => {
       render();
     },
     onEnter(): void {
+      applySetupTarget();
       const stale = Date.now() - state.doctor.checkedAt > 60_000;
-      if (!state.doctor.report || stale) host.refreshDoctor();
+      if (state.doctor.status !== "running" && (!state.doctor.report || stale)) {
+        host.refreshDoctor();
+      }
     },
     commands(): Record<string, () => void> {
       const base = { ...listPaneCommands(), ...actionsPaneCommands() };

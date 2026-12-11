@@ -25,8 +25,12 @@ export function listBackends(): string[] {
   return Array.from(backends.keys());
 }
 
-/** Initialize all built-in backends */
+let builtinsRegistered = false;
+
+/** Initialize all built-in backends (idempotent) */
 export function registerBuiltinBackends(): void {
+  if (builtinsRegistered) return;
+  builtinsRegistered = true;
   registerBackend(new WhisperLocalBackend());
   registerBackend(new FasterWhisperBackend());
   registerBackend(new WhisperCppBackend());

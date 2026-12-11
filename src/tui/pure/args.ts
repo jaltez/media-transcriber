@@ -1,7 +1,7 @@
 import { basename } from "node:path";
-import type { ProgressEvent } from "../../types/index.js";
+import { BACKEND_IDS, type BackendId, type ProgressEvent } from "../../types/index.js";
 import type { Settings } from "../../config/settings.js";
-
+import { formatBytes } from "./queue.js";
 /**
  * Bridge between the TUI and the CLI: build the argv for a child
  * `media-transcriber` process and parse its NDJSON progress stream. The TUI
@@ -99,23 +99,66 @@ export function enhanceFormFromSettings(settings: Settings): EnhanceForm {
 }
 
 /** Write the run forms back into a draft Settings object; everything else kept. */
-export function settingsFromForms(settings: Settings, transcribe: TranscribeForm, enhance: EnhanceForm): Settings {
+export function settingsFromForms(
+  settings: Settings,
+  transcribe: TranscribeForm,
+  enhance: EnhanceForm,
+  source?: "transcribe" | "enhance",
+): Settings {
   const formats = transcribe.formats
     .split(",")
     .map(part => part.trim())
     .filter((part): part is "txt" | "srt" => part === "txt" || part === "srt");
+  const rawEnhancer = transcribe.enhancer as string;
+  const transcribeEnhancer = (rawEnhancer === "off" ? "none" : rawEnhancer) as TranscribeForm["enhancer"];
+
+  const baseOpts = settings.enhanceOptions;
+  const baseDfn = String(baseOpts.dfnAtten ?? "off") as DfnAtten;
+  let declick: boolean;
+  let humNotch: boolean;
+  let howlNotch: boolean;
+  let dfnAtten: DfnAtten;
+  if (source === "enhance") {
+    declick = enhance.declick;
+    humNotch = enhance.humNotch;
+    howlNotch = enhance.howlNotch;
+    dfnAtten = enhance.dfnAtten;
+  } else if (source === "transcribe") {
+    declick = transcribe.declick;
+    humNotch = transcribe.humNotch;
+    howlNotch = transcribe.howlNotch;
+    dfnAtten = transcribe.dfnAtten;
+  } else {
+    declick = enhance.declick !== baseOpts.declick && transcribe.declick === baseOpts.declick
+      ? enhance.declick
+      : transcribe.declick;
+    humNotch = enhance.humNotch !== baseOpts.humNotch && transcribe.humNotch === baseOpts.humNotch
+      ? enhance.humNotch
+      : transcribe.humNotch;
+    howlNotch = enhance.howlNotch !== baseOpts.howlNotch && transcribe.howlNotch === baseOpts.howlNotch
+      ? enhance.howlNotch
+      : transcribe.howlNotch;
+    dfnAtten = transcribe.dfnAtten !== baseDfn && enhance.dfnAtten === baseDfn
+      ? transcribe.dfnAtten
+      : enhance.dfnAtten;
+  }
+
+  const validBackend: BackendId = (BACKEND_IDS as readonly string[]).includes(transcribe.backend)
+    ? (transcribe.backend as BackendId)
+    : settings.transcribe.backend;
+
   return {
     ...settings,
     transcribe: {
       ...settings.transcribe,
-      backend: transcribe.backend,
+      backend: validBackend,
       model: transcribe.model,
       language: transcribe.language,
       style: transcribe.style,
       formats: formats.length > 0 ? formats : settings.transcribe.formats,
       outputDir: transcribe.outputDir,
       device: transcribe.device,
-      enhancer: transcribe.enhancer,
+      enhancer: transcribeEnhancer,
       enhanceProfile: transcribe.enhanceProfile,
     },
     enhance: {
@@ -127,10 +170,10 @@ export function settingsFromForms(settings: Settings, transcribe: TranscribeForm
     },
     enhanceOptions: {
       ...settings.enhanceOptions,
-      declick: transcribe.declick,
-      humNotch: transcribe.humNotch,
-      howlNotch: transcribe.howlNotch,
-      dfnAtten: enhance.dfnAtten === "off" ? undefined : Number(enhance.dfnAtten),
+      declick,
+      humNotch,
+      howlNotch,
+      dfnAtten: dfnAtten === "off" ? undefined : Number(dfnAtten),
     },
   };
 }
@@ -165,9 +208,23 @@ export function buildEnhanceArgs(form: EnhanceForm, inputFile: string): string[]
   return args;
 }
 
-export function buildDoctorArgs(): string[] {
-  return ["doctor", "--all", "--json"];
+export function buildDoctorArgs(opts: { noCache?: boolean; noRemote?: boolean } = {}): string[] {
+  const args = ["doctor", "--all", "--json"];
+  if (opts.noRemote !== false) args.push("--no-remote");
+  if (opts.noCache) args.push("--no-cache");
+  return args;
 }
+
+const PROGRESS_EVENTS: Record<string, true> = {
+  batch_start: true,
+  file_start: true,
+  step_start: true,
+  step_progress: true,
+  model_progress: true,
+  step_complete: true,
+  file_complete: true,
+  batch_complete: true,
+};
 
 /**
  * Parse one NDJSON line from the child's stderr. Returns the typed
@@ -179,11 +236,46 @@ export function parseProgressLine(line: string): ProgressEvent | null {
   if (!trimmed.startsWith("{")) return null;
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (typeof parsed["event"] !== "string") return null;
+    if (typeof parsed["event"] !== "string" || !PROGRESS_EVENTS[parsed["event"]]) return null;
     return parsed as unknown as ProgressEvent;
   } catch {
     return null;
   }
+}
+
+/**
+ * Extract a true 0..1 completion fraction when known; returns null when an
+ * event only reports part numbers (never conflating part 1/1 start with 100%).
+ */
+export function progressFraction(event: ProgressEvent): number | null {
+  if (event.event === "step_progress") {
+    if (typeof event.fraction === "number" && Number.isFinite(event.fraction)) {
+      return Math.min(1, Math.max(0, event.fraction));
+    }
+    return null;
+  }
+  if (event.event === "model_progress") {
+    if (typeof event.totalBytes === "number" && event.totalBytes > 0 && Number.isFinite(event.bytes)) {
+      return Math.min(1, Math.max(0, event.bytes / event.totalBytes));
+    }
+    return null;
+  }
+  return null;
+}
+
+function formatModelProgress(event: Extract<ProgressEvent, { event: "model_progress" }>): string {
+  const verb = event.action === "copy" ? "Copying" : "Downloading";
+  const parts = [`${verb} ${event.model}`];
+  if (typeof event.totalBytes === "number" && event.totalBytes > 0) {
+    const pct = Math.round(Math.min(1, Math.max(0, event.bytes / event.totalBytes)) * 100);
+    const done = event.bytes > 0 ? formatBytes(event.bytes) : "0 B";
+    parts.push(`${done} / ${formatBytes(event.totalBytes)} (${pct}%)`);
+  } else if (event.bytes > 0) {
+    parts.push(formatBytes(event.bytes));
+  } else if (event.message) {
+    parts.push(event.message);
+  }
+  return parts.join(" · ");
 }
 
 /** Humanize a progress event into one log line for the TUI run view. */
@@ -197,6 +289,8 @@ export function describeProgressEvent(event: ProgressEvent): string | null {
       return `  · ${event.step}${event.message ? ` — ${event.message}` : ""}`;
     case "step_progress":
       return `  · ${event.step}${event.message ? ` — ${event.message}` : ""}`;
+    case "model_progress":
+      return `  · ${formatModelProgress(event)}`;
     case "step_complete":
       return null;
     case "file_complete":
@@ -226,10 +320,11 @@ export const STEP_LABELS: Record<string, string> = {
 };
 
 /**
- * One-line status for the workbench while a file is in flight. Step events
- * only; transcribe names the file so long models stay identifiable.
+ * One-line status for the workbench while a file is in flight. Step and model
+ * transfer events only; transcribe names the file so long models stay identifiable.
  */
 export function stepLine(event: ProgressEvent): string | null {
+  if (event.event === "model_progress") return formatModelProgress(event);
   if (event.event !== "step_start" && event.event !== "step_progress") return null;
   const label = STEP_LABELS[event.step] ?? event.step;
   const filePart = event.step === "transcribe" && "file" in event ? ` ${basename(event.file)}` : "";

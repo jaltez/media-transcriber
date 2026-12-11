@@ -53,3 +53,67 @@ export function formatHuman(result: BatchResult): string {
 export function formatProgressJson(event: ProgressEvent): string {
   return JSON.stringify(event);
 }
+
+/**
+ * Format a byte count for live transfer progress (e.g. "412 MB", "2.2 GB").
+ */
+export function formatByteCount(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const exp = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / 1024 ** exp;
+  const decimals = exp === 0 ? 0 : exp === 2 && value >= 100 ? 0 : 1;
+  return `${value.toFixed(decimals)} ${units[exp]!}`;
+}
+
+/**
+ * Format a `model_progress` event as a concise status line for terminal spinners.
+ */
+export function formatModelProgress(
+  event: Extract<ProgressEvent, { event: "model_progress" }>,
+): string {
+  const verb = event.action === "copy" ? "Copying" : "Downloading";
+  if (event.totalBytes !== undefined && event.totalBytes > 0) {
+    const pct = Math.min(100, Math.max(0, Math.round((event.bytes / event.totalBytes) * 100)));
+    return `${verb} ${event.model} — ${formatByteCount(event.bytes)} / ${formatByteCount(event.totalBytes)} (${pct}%)`;
+  }
+  if (event.bytes > 0) {
+    return `${verb} ${event.model} — ${formatByteCount(event.bytes)}`;
+  }
+  if (event.message) {
+    return `${verb} ${event.model} — ${event.message}`;
+  }
+  return `${verb} ${event.model}`;
+}
+
+/**
+ * Format a `step_progress` event with part counts and overall completion percentage.
+ */
+export function formatStepProgress(
+  event: Extract<ProgressEvent, { event: "step_progress" }>,
+  stepLabel: string,
+): string {
+  const parts: string[] = [stepLabel];
+  if (event.total > 1) {
+    parts.push(`[${event.current}/${event.total}]`);
+  }
+
+  let pct: number | null = null;
+  if (event.fraction !== undefined && Number.isFinite(event.fraction)) {
+    pct = Math.min(100, Math.max(0, Math.round(event.fraction * 100)));
+    parts.push(`${pct}%`);
+  } else if (event.total <= 1) {
+    parts.push(`[${event.current}/${event.total}]`);
+  }
+
+  let detail = event.message?.trim();
+  if (detail && pct !== null) {
+    if (/^\d+%$/.test(detail)) {
+      detail = "";
+    } else if (event.total <= 1) {
+      detail = detail.replace(new RegExp(`\\s*·\\s*${pct}%$`), "").trim();
+    }
+  }
+
+  return detail ? `${parts.join(" ")} - ${detail}` : parts.join(" ");
+}

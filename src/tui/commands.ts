@@ -13,6 +13,8 @@ export interface AvailabilityState {
   job: { kind: string } | null;
   items: Array<{ status: string }>;
   doctor: { ready: boolean } | null;
+  selectedUnavailable?: boolean;
+  hasReadyAlternative?: boolean;
 }
 
 export interface Command {
@@ -42,6 +44,7 @@ export const COMMANDS: readonly Command[] = [
   { id: "screen.models", title: "Go to Models", group: "Anywhere" },
   { id: "screen.setup", title: "Go to Setup", group: "Anywhere" },
   { id: "screen.settings", title: "Go to Settings", group: "Anywhere" },
+  { id: "rail.enter", title: "Focus screen", group: "Anywhere" },
   { id: "list.up", title: "Move up", group: "Anywhere" },
   { id: "list.down", title: "Move down", group: "Anywhere" },
   { id: "list.pageUp", title: "Page up", group: "Anywhere" },
@@ -59,17 +62,26 @@ export const COMMANDS: readonly Command[] = [
   { id: "files.paste", title: "Paste paths", group: "Files" },
   { id: "queue.remove", title: "Remove from queue", group: "Queue" },
   { id: "queue.clearFinished", title: "Remove finished", group: "Queue" },
+  { id: "queue.clearAll", title: "Clear queue", group: "Queue" },
+  { id: "queue.copyPath", title: "Copy path", group: "Queue" },
   { id: "queue.openOutput", title: "Open output", group: "Queue" },
   { id: "queue.view", title: "View result", group: "Queue" },
   { id: "options.previous", title: "Previous value", group: "Options" },
   { id: "options.next", title: "Next value", group: "Options" },
   { id: "options.edit", title: "Edit value", group: "Options" },
+  { id: "workbench.fixInSetup", title: "Fix in Setup", group: "Options", available: state => state.doctor !== null && (state.selectedUnavailable ?? !state.doctor.ready) },
+  { id: "workbench.useReadyEngine", title: "Switch to ready engine", group: "Options", available: state => state.doctor !== null && state.hasReadyAlternative === true },
+  { id: "workbench.logUp", title: "Scroll log up", group: "Options" },
+  { id: "workbench.logDown", title: "Scroll log down", group: "Options" },
   { id: "run.start", title: "Start", group: "Options", available: state => state.job === null && state.items.some(item => item.status === "pending" || item.status === "failed") },
   { id: "run.rerunAll", title: "Run everything again", group: "Options", available: state => state.job === null && state.items.length > 0 },
   { id: "run.cancel", title: "Stop", group: "Options", available: state => state.job?.kind === "run" },
   { id: "models.scan", title: "Scan for models", group: "Models" },
   { id: "models.deepScan", title: "Deep scan", group: "Models" },
   { id: "models.verify", title: "Verify hashes", group: "Models" },
+  { id: "models.download", title: "Download model", group: "Models" },
+  { id: "models.delete", title: "Delete cached model", group: "Models" },
+  { id: "models.useForRuns", title: "Use for runs", group: "Models" },
   { id: "models.use", title: "Always use this file", group: "Models" },
   { id: "models.copyToCache", title: "Copy into the app cache", group: "Models" },
   { id: "models.forget", title: "Forget the saved path", group: "Models" },
@@ -78,15 +90,15 @@ export const COMMANDS: readonly Command[] = [
   { id: "models.toggleOthers", title: "Other speech models", group: "Models" },
   { id: "job.cancel", title: "Stop the job", group: "Anywhere", available: state => state.job !== null },
   { id: "actions.run", title: "Run action", group: "Anywhere" },
+  { id: "setup.open", title: "Install or inspect selected item", group: "Setup" },
   { id: "setup.recheck", title: "Check again", group: "Setup" },
-  { id: "setup.install", title: "Install…", group: "Setup", available: state => state.doctor !== null && !state.doctor.ready },
+  { id: "setup.install", title: "Install…", group: "Setup", available: state => state.doctor !== null },
   { id: "setup.setDefault", title: "Make default engine", group: "Setup" },
   { id: "setup.copyCommand", title: "Copy a command", group: "Setup" },
   { id: "settings.previous", title: "Previous value", group: "Settings" },
   { id: "settings.next", title: "Next value", group: "Settings" },
   { id: "settings.edit", title: "Edit setting", group: "Settings" },
 ];
-
 function nav(context: Context, pane: string): Binding[] {
   return [
     { context, pane, key: "up", command: "list.up" },
@@ -112,8 +124,20 @@ export const BINDINGS: readonly Binding[] = [
   { context: "global", key: "5", command: "screen.settings" },
   { context: "global", key: "q", command: "app.quit" },
   { context: "global", key: "ctrl+c", command: "app.quit" },
+  { context: "global", key: "c", command: "job.cancel" },
   { context: "global", key: "tab", command: "app.nextPane" },
   { context: "global", key: "shift+tab", command: "app.prevPane" },
+  // global: rail
+  { context: "global", pane: "rail", key: "up", command: "list.up" },
+  { context: "global", pane: "rail", key: "k", command: "list.up" },
+  { context: "global", pane: "rail", key: "down", command: "list.down" },
+  { context: "global", pane: "rail", key: "j", command: "list.down" },
+  { context: "global", pane: "rail", key: "home", command: "list.home" },
+  { context: "global", pane: "rail", key: "end", command: "list.end" },
+  { context: "global", pane: "rail", key: "return", command: "rail.enter" },
+  { context: "global", pane: "rail", key: "space", command: "rail.enter" },
+  { context: "global", pane: "rail", key: "right", command: "rail.enter" },
+  { context: "global", pane: "rail", key: "l", command: "rail.enter" },
   // workbench: files
   ...nav("workbench", "files"),
   { context: "workbench", pane: "files", key: "return", command: "files.open" },
@@ -135,6 +159,8 @@ export const BINDINGS: readonly Binding[] = [
   { context: "workbench", pane: "queue", key: "x", command: "queue.remove" },
   { context: "workbench", pane: "queue", key: "return", command: "queue.remove" },
   { context: "workbench", pane: "queue", key: "a", command: "queue.clearFinished" },
+  { context: "workbench", pane: "queue", key: "X", command: "queue.clearAll" },
+  { context: "workbench", pane: "queue", key: "y", command: "queue.copyPath" },
   { context: "workbench", pane: "queue", key: "o", command: "queue.openOutput" },
   { context: "workbench", pane: "queue", key: "v", command: "queue.view" },
   // workbench: options
@@ -146,32 +172,41 @@ export const BINDINGS: readonly Binding[] = [
   { context: "workbench", key: "r", command: "run.start" },
   { context: "workbench", key: "R", command: "run.rerunAll" },
   { context: "workbench", key: "c", command: "run.cancel" },
+  { context: "workbench", key: "F", command: "workbench.fixInSetup" },
+  { context: "workbench", key: "S", command: "workbench.useReadyEngine" },
+  { context: "workbench", key: "[", command: "workbench.logUp" },
+  { context: "workbench", key: "]", command: "workbench.logDown" },
   { context: "workbench", key: "o", command: "queue.openOutput" },
   { context: "workbench", key: "v", command: "queue.view" },
   { context: "workbench", key: "escape", command: "app.escape" },
   // models
   ...nav("models", "list"),
-  { context: "models", pane: "list", key: "r", command: "models.scan" },
-  { context: "models", pane: "list", key: "D", command: "models.deepScan" },
-  { context: "models", pane: "list", key: "v", command: "models.verify" },
-  { context: "models", pane: "list", key: "u", command: "models.use" },
-  { context: "models", pane: "list", key: "C", command: "models.copyToCache" },
-  { context: "models", pane: "list", key: "f", command: "models.forget" },
-  { context: "models", pane: "list", key: "y", command: "models.copyPath" },
-  { context: "models", pane: "list", key: "o", command: "models.openFolder" },
-  { context: "models", pane: "list", key: "x", command: "models.toggleOthers" },
+  { context: "models", pane: "list", key: "backspace", command: "models.delete" },
   ...nav("models", "actions"),
   { context: "models", pane: "actions", key: "return", command: "actions.run" },
+  { context: "models", key: "r", command: "models.scan" },
+  { context: "models", key: "D", command: "models.deepScan" },
+  { context: "models", key: "v", command: "models.verify" },
+  { context: "models", key: "d", command: "models.download" },
+  { context: "models", key: "X", command: "models.delete" },
+  { context: "models", key: "s", command: "models.useForRuns" },
+  { context: "models", key: "u", command: "models.use" },
+  { context: "models", key: "C", command: "models.copyToCache" },
+  { context: "models", key: "f", command: "models.forget" },
+  { context: "models", key: "y", command: "models.copyPath" },
+  { context: "models", key: "o", command: "models.openFolder" },
+  { context: "models", key: "x", command: "models.toggleOthers" },
   { context: "models", key: "c", command: "job.cancel" },
   { context: "models", key: "escape", command: "app.escape" },
   // setup
   ...nav("setup", "list"),
-  { context: "setup", pane: "list", key: "r", command: "setup.recheck" },
-  { context: "setup", pane: "list", key: "i", command: "setup.install" },
-  { context: "setup", pane: "list", key: "d", command: "setup.setDefault" },
-  { context: "setup", pane: "list", key: "y", command: "setup.copyCommand" },
+  { context: "setup", pane: "list", key: "return", command: "setup.open" },
   ...nav("setup", "actions"),
   { context: "setup", pane: "actions", key: "return", command: "actions.run" },
+  { context: "setup", key: "r", command: "setup.recheck" },
+  { context: "setup", key: "i", command: "setup.install" },
+  { context: "setup", key: "d", command: "setup.setDefault" },
+  { context: "setup", key: "y", command: "setup.copyCommand" },
   { context: "setup", key: "c", command: "job.cancel" },
   { context: "setup", key: "escape", command: "app.escape" },
   // settings
@@ -179,8 +214,6 @@ export const BINDINGS: readonly Binding[] = [
   { context: "settings", pane: "list", key: "left", command: "settings.previous" },
   { context: "settings", pane: "list", key: "right", command: "settings.next" },
   { context: "settings", pane: "list", key: "return", command: "settings.edit" },
-  ...nav("settings", "actions"),
-  { context: "settings", pane: "actions", key: "return", command: "actions.run" },
   { context: "settings", key: "c", command: "job.cancel" },
   { context: "settings", key: "escape", command: "app.escape" },
 ];
@@ -207,8 +240,11 @@ export function lookup(context: Context, pane: string | undefined, key: string):
     (pane !== undefined
       ? BINDINGS.find(b => b.key === key && b.context === context && b.pane === pane)?.command
       : undefined)
+    ?? (pane !== undefined
+      ? BINDINGS.find(b => b.key === key && b.context === "global" && b.pane === pane)?.command
+      : undefined)
     ?? BINDINGS.find(b => b.key === key && b.context === context && b.pane === undefined)?.command
-    ?? BINDINGS.find(b => b.key === key && b.context === "global")?.command;
+    ?? BINDINGS.find(b => b.key === key && b.context === "global" && b.pane === undefined)?.command;
   if (!id) return undefined;
   return COMMANDS.find(command => command.id === id);
 }
@@ -217,32 +253,60 @@ type HintRow = [key: string, title: string];
 
 const HINTS: Record<string, HintRow[]> = {
   "workbench:files": [
-    ["↑↓", "Move"], ["enter", "Open"], ["space", "Add"], ["/", "Search"],
-    ["a", "Add all"], ["t", "All files"], ["d", "Go to"], ["p", "Paste"],
+    ["space", "Add"], ["enter", "Open"], ["/", "Search"], ["tab", "Panes"],
+    ["↑↓", "Move"], ["a", "Add all"], ["t", "All files"], ["d", "Go to"], ["p", "Paste"],
   ],
   "workbench:queue": [
-    ["↑↓", "Move"], ["space", "Remove"], ["a", "Remove finished"], ["o", "Open output"], ["v", "View"],
+    ["space", "Remove"], ["X", "Clear"], ["v", "View"], ["o", "Open output"], ["y", "Copy path"], ["↑↓", "Move"],
   ],
   "workbench:options": [
-    ["↑↓", "Move"], ["←→", "Change"], ["enter", "Edit"], ["r", "Start"], ["R", "Rerun all"],
+    ["←→", "Change"], ["enter", "Edit"], ["r", "Start"], ["R", "Rerun all"], ["[ ]", "Log"], ["↑↓", "Move"],
   ],
   "models:list": [
-    ["↑↓", "Move"], ["r", "Scan"], ["D", "Deep scan"], ["v", "Verify"], ["u", "Use file"],
-    ["C", "Copy to cache"], ["y", "Copy path"], ["o", "Folder"], ["x", "Other models"],
+    ["d", "Download"], ["s", "Use"], ["r", "Scan"], ["D", "Deep"],
+    ["v", "Verify"], ["C", "Cache"], ["X", "Delete"], ["x", "Others"], ["↑↓", "Move"],
   ],
   "models:actions": [["↑↓", "Move"], ["enter", "Run"], ["tab", "Back"]],
   "setup:actions": [["↑↓", "Move"], ["enter", "Run"], ["tab", "Back"]],
   "setup:list": [
-    ["↑↓", "Move"], ["enter", "Install or check"], ["r", "Check again"], ["d", "Make default"], ["y", "Copy command"],
+    ["enter", "Install or check"], ["r", "Check again"], ["d", "Make default"], ["y", "Copy command"], ["↑↓", "Move"],
   ],
-  "settings:list": [["↑↓", "Move"], ["←→", "Change"], ["enter", "Edit"]],
-  "settings:actions": [["↑↓", "Move"], ["enter", "Run"], ["tab", "Back"]],
+  "settings:list": [["←→", "Change"], ["enter", "Edit"], ["↑↓", "Move"]],
 };
 
-export function hintsFor(context: Context, pane: string | undefined): Array<{ key: string; title: string }> {
+export function hintsFor(
+  context: Context,
+  pane: string | undefined,
+  availability?: AvailabilityState,
+): Array<{ key: string; title: string }> {
+  if (pane === "rail") {
+    const railHints: Array<{ key: string; title: string }> = [
+      { key: "↑↓", title: "Switch" },
+      { key: "enter", title: "Focus" },
+      { key: "1-5", title: "Jump" },
+      { key: "q", title: "Quit" },
+    ];
+    if (availability?.job) railHints.unshift({ key: "c", title: "Stop" });
+    railHints.unshift({ key: "ctrl+k", title: "commands" });
+    return railHints;
+  }
   const rows = pane !== undefined ? HINTS[`${context}:${pane}`] : undefined;
   const result = (rows ?? []).map(([key, title]) => ({ key, title }));
-  result.unshift({ key: "tab", title: "Panes" });
+  if (
+    availability
+    && context === "workbench"
+    && (pane === "files" || pane === "queue")
+    && availability.job === null
+    && availability.items.some(item => item.status === "pending" || item.status === "failed")
+  ) {
+    result.unshift({ key: "r", title: "Start" });
+  }
+  if (availability?.job) {
+    result.unshift({ key: "c", title: "Stop" });
+  }
+  if (!result.some(hint => hint.key === "tab")) {
+    result.splice(Math.min(3, result.length), 0, { key: "tab", title: "Panes" });
+  }
   result.unshift({ key: "ctrl+k", title: "commands" });
   return result;
 }

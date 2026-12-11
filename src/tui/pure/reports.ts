@@ -1,5 +1,6 @@
 import type { ModelResolution } from "../../models/resolve.js";
-
+import type { ProgressEvent } from "../../types/index.js";
+import { parseProgressLine } from "./args.js";
 /**
  * Parsers and argv builders for everything the TUI drives as a child CLI
  * process in --json mode. Parsers return null for anything that is not the
@@ -131,6 +132,49 @@ export function parseModelAction(stdout: string): ModelActionReport | null {
   return parsed as unknown as ModelActionReport;
 }
 
+export interface ModelDownloadReport {
+  model: string;
+  quant: string;
+  path: string;
+  bytes: number;
+  source: string;
+  status: string;
+}
+
+export function parseModelDownload(stdout: string): ModelDownloadReport | null {
+  const parsed = jsonObject(stdout);
+  if (!parsed || typeof parsed["model"] !== "string" || typeof parsed["path"] !== "string") return null;
+  return parsed as unknown as ModelDownloadReport;
+}
+
+export interface ModelRemoveReport {
+  model: string;
+  removed: string[];
+  bytesFreed: number;
+  pointerCleared: boolean;
+}
+
+export function parseModelRemove(stdout: string): ModelRemoveReport | null {
+  const parsed = jsonObject(stdout);
+  if (
+    !parsed
+    || typeof parsed["model"] !== "string"
+    || !Array.isArray(parsed["removed"])
+    || typeof parsed["bytesFreed"] !== "number"
+    || typeof parsed["pointerCleared"] !== "boolean"
+  ) {
+    return null;
+  }
+  return parsed as unknown as ModelRemoveReport;
+}
+
+export type ModelProgressEvent = Extract<ProgressEvent, { event: "model_progress" }>;
+
+export function parseModelDownloadProgress(line: string): ModelProgressEvent | null {
+  const event = parseProgressLine(line);
+  if (!event || event.event !== "model_progress") return null;
+  return event;
+}
 // --- setup plan / install ----------------------------------------------------
 
 export interface InstallChoiceJson {
@@ -246,6 +290,13 @@ export function buildModelsForgetArgs(model: string): string[] {
   return ["models", "forget", model, "--json"];
 }
 
+export function buildModelsDownloadArgs(model: string, quant?: string): string[] {
+  return ["models", "download", model, ...(quant ? ["--quant", quant] : []), "--json"];
+}
+
+export function buildModelsRemoveArgs(model: string): string[] {
+  return ["models", "remove", model, "--json"];
+}
 export function buildSetupPlanArgs(target: string): string[] {
   return ["setup", target, "--json"];
 }

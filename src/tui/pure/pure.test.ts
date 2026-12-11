@@ -1,9 +1,9 @@
 import { describe, it, expect } from "vitest";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { fuzzyFilter, fuzzyScore } from "./fuzzy.js";
-import { parsePastedPaths, splitPathTokens } from "./paste-paths.js";
+import { expandHome, parsePastedPaths, splitPathTokens } from "./paste-paths.js";
 import { DEFAULT_SETTINGS } from "../../config/settings.js";
 import {
   buildDoctorArgs,
@@ -16,14 +16,18 @@ import {
   meter,
   parseProgressLine,
   parseRunOutcome,
+  progressFraction,
   settingsFromForms,
   stepLine,
   transcribeFormFromSettings,
   truncateEnd,
   truncateStart,
+  type TranscribeForm,
 } from "./args.js";
 import { parseDoctorReport } from "./reports.js";
 import {
+  compactPath,
+  fitBorderTitle,
   formatBytes,
   listDirectory,
   MAX_STATED_ENTRIES,
@@ -93,8 +97,22 @@ describe("parsePastedPaths", () => {
     expect(parsed.dirs).toEqual(["/tmp"]);
     expect(parsed.rejected).toEqual(["/b/notes.txt", "/missing.mp3"]);
   });
-});
 
+  it("expands ~ in pasted paths to the user home directory", () => {
+    const home = homedir();
+    const file = `${home}/clips/talk.mp3`;
+    const folder = `${home}/recordings`;
+    const parsed = parsePastedPaths("~/clips/talk.mp3\n~/recordings", {
+      exists: (p) => p === file || p === folder,
+      isFile: (p) => p === file,
+    });
+    expect(parsed.files).toEqual([file]);
+    expect(parsed.dirs).toEqual([folder]);
+    expect(expandHome("~/a.wav", "/Users/dev")).toBe("/Users/dev/a.wav");
+    expect(expandHome("~", "/Users/dev")).toBe("/Users/dev");
+    expect(expandHome("/abs/a.wav", "/Users/dev")).toBe("/abs/a.wav");
+  });
+});
 describe("buildTranscribeArgs", () => {
   it("maps every form field to the corresponding CLI flag", () => {
     const args = buildTranscribeArgs(
@@ -142,8 +160,10 @@ describe("buildEnhanceArgs / buildDoctorArgs", () => {
     )).toEqual(["enhance", "/in/a.wav", "--json", "--enhancer", "deepfilternet", "--enhance-profile", "asr", "--report", "/o"]);
   });
 
-  it("doctor runs all backends in json mode", () => {
-    expect(buildDoctorArgs()).toEqual(["doctor", "--all", "--json"]);
+  it("doctor runs all backends in json mode and skips remote checks by default", () => {
+    expect(buildDoctorArgs()).toEqual(["doctor", "--all", "--json", "--no-remote"]);
+    expect(buildDoctorArgs({ noRemote: false })).toEqual(["doctor", "--all", "--json"]);
+    expect(buildDoctorArgs({ noCache: true })).toEqual(["doctor", "--all", "--json", "--no-remote", "--no-cache"]);
   });
 });
 
@@ -211,8 +231,49 @@ describe("settings ↔ forms", () => {
     );
     expect(next).toEqual(settings);
   });
-});
 
+  it("persists transcribe dfnAtten and enhance declick/humNotch/howlNotch without reverting", () => {
+    const base = structuredClone(DEFAULT_SETTINGS);
+    const t1 = transcribeFormFromSettings(base);
+    const e1 = enhanceFormFromSettings(base);
+    t1.dfnAtten = "12";
+    // Implicit source detection preserves Transcribe's dfnAtten change
+    const afterTranscribe = settingsFromForms(base, t1, e1);
+    expect(afterTranscribe.enhanceOptions.dfnAtten).toBe(12);
+
+    const t2 = transcribeFormFromSettings(afterTranscribe);
+    const e2 = enhanceFormFromSettings(afterTranscribe);
+    e2.declick = true;
+    e2.humNotch = false;
+    e2.howlNotch = true;
+    // Implicit source detection preserves Enhance's tuning changes without reverting dfnAtten
+    const afterEnhance = settingsFromForms(afterTranscribe, t2, e2);
+    expect(afterEnhance.enhanceOptions.declick).toBe(true);
+    expect(afterEnhance.enhanceOptions.humNotch).toBe(false);
+    expect(afterEnhance.enhanceOptions.howlNotch).toBe(true);
+    expect(afterEnhance.enhanceOptions.dfnAtten).toBe(12);
+
+    // Explicit source selects all four tuning fields from that screen
+    const t3 = transcribeFormFromSettings(afterEnhance);
+    const e3 = enhanceFormFromSettings(afterEnhance);
+    e3.declick = false;
+    e3.dfnAtten = "20";
+    const explicitEnhance = settingsFromForms(afterEnhance, t3, e3, "enhance");
+    expect(explicitEnhance.enhanceOptions.declick).toBe(false);
+    expect(explicitEnhance.enhanceOptions.dfnAtten).toBe(20);
+
+    t3.howlNotch = false;
+    t3.dfnAtten = "6";
+    const explicitTranscribe = settingsFromForms(explicitEnhance, t3, e3, "transcribe");
+    expect(explicitTranscribe.enhanceOptions.howlNotch).toBe(false);
+    expect(explicitTranscribe.enhanceOptions.dfnAtten).toBe(6);
+
+    // Defensively normalizes legacy "off" enhancer to "none"
+    const legacyEnhancer = "off" as unknown as TranscribeForm["enhancer"];
+    const legacy: TranscribeForm = { ...transcribeFormFromSettings(base), enhancer: legacyEnhancer };
+    expect(settingsFromForms(base, legacy, e1, "transcribe").transcribe.enhancer).toBe("none");
+  });
+});
 describe("enhancement tuning flags", () => {
   it("emits none of the tuning flags at their CLI defaults", () => {
     const transcribe = buildTranscribeArgs(
@@ -359,12 +420,37 @@ describe("stepLine / meter / formatElapsed / truncation", () => {
   });
 });
 
-describe("parseProgressLine / describeProgressEvent", () => {
-  it("parses NDJSON events and ignores foreign lines", () => {
+describe("parseProgressLine / progressFraction / describeProgressEvent", () => {
+  it("parses NDJSON events including model_progress and ignores foreign lines", () => {
     const event = parseProgressLine('{"event":"file_complete","file":"/a.wav","success":true}');
     expect(event).toMatchObject({ event: "file_complete", success: true });
+    const step = parseProgressLine('{"event":"step_progress","file":"/a.wav","step":"transcribe","current":1,"total":2,"fraction":0.35}');
+    expect(step).toMatchObject({ event: "step_progress", fraction: 0.35 });
+    const model = parseProgressLine('{"event":"model_progress","model":"cohere-transcribe-2.0","action":"download","bytes":52428800,"totalBytes":104857600}');
+    expect(model).toMatchObject({ event: "model_progress", model: "cohere-transcribe-2.0", bytes: 52428800 });
+    expect(parseProgressLine('{"event":"install_start","command":"uv"}')).toBeNull();
     expect(parseProgressLine("ffmpeg noise")).toBeNull();
     expect(parseProgressLine("{broken")).toBeNull();
+  });
+
+  it("computes true progressFraction and never reports 1.0 on part 1/1 start", () => {
+    expect(progressFraction({ event: "step_progress", file: "/a.wav", step: "transcribe", current: 1, total: 1 })).toBeNull();
+    expect(progressFraction({ event: "step_progress", file: "/a.wav", step: "transcribe", current: 1, total: 1, fraction: 0.42 })).toBe(0.42);
+    expect(progressFraction({ event: "model_progress", model: "cohere-transcribe-2.0", action: "download", bytes: 500, totalBytes: 1000 })).toBe(0.5);
+    expect(progressFraction({ event: "model_progress", model: "cohere-transcribe-2.0", action: "copy", bytes: 500 })).toBeNull();
+    expect(progressFraction({ event: "step_start", file: "/a.wav", step: "transcribe" })).toBeNull();
+  });
+
+  it("formats model_progress in stepLine and describeProgressEvent", () => {
+    const evt = {
+      event: "model_progress" as const,
+      model: "cohere-transcribe-2.0",
+      action: "download" as const,
+      bytes: 512 * 1024 * 1024,
+      totalBytes: 1024 * 1024 * 1024,
+    };
+    expect(stepLine(evt)).toBe("Downloading cohere-transcribe-2.0 · 512.0 MB / 1.0 GB (50%)");
+    expect(describeProgressEvent(evt)).toContain("Downloading cohere-transcribe-2.0");
   });
 
   it("describes file events and skips step_complete noise", () => {
@@ -373,7 +459,6 @@ describe("parseProgressLine / describeProgressEvent", () => {
     expect(describeProgressEvent({ event: "step_complete", file: "/a.wav", step: "convert", message: "" })).toBeNull();
   });
 });
-
 describe("queue helpers", () => {
   it("stages paths deduped and unstages by path", () => {
     const paths = (queue: { path: string }[]) => queue.map((item) => item.path);
@@ -401,6 +486,23 @@ describe("queue helpers", () => {
     expect(formatBytes(0)).toBe("");
     expect(formatBytes(2048)).toBe("2.0 KB");
     expect(formatBytes(5 * 1024 * 1024)).toBe("5.0 MB");
+  });
+
+  it("fits paths compactly without trailing padding while keeping the tail", () => {
+    expect(compactPath("/a/b/c.wav", 20)).toBe("/a/b/c.wav");
+    expect(compactPath("/a/b/c.wav", 10)).toBe("/a/b/c.wav");
+    expect(compactPath("/home/user/audio/clip.wav", 12)).toBe("…io/clip.wav");
+    expect(compactPath("/a/b/c.wav", 1)).toBe("v");
+    expect(compactPath("/a/b/c.wav", 0)).toBe("");
+  });
+
+  it("truncates border titles to paneWidth - 4 (min 4) so OpenTUI never drops them", () => {
+    expect(fitBorderTitle("Files", 20)).toBe("Files");
+    expect(fitBorderTitle("0123456789abcdef", 20)).toBe("0123456789abcdef");
+    expect(fitBorderTitle("0123456789abcdefg", 20)).toBe("0123456789abcde…");
+    expect(fitBorderTitle("Long title", 6)).toBe("Lon…");
+    expect(fitBorderTitle("Long title", 0)).toBe("Lon…");
+    expect(fitBorderTitle("Long title", Number.NaN)).toBe("Lon…");
   });
 
   const mixed = [

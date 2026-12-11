@@ -22,6 +22,7 @@ import {
 } from "../deps/speech-lm.js";
 import {
   discoverTranscribeCpp,
+  hasNvidiaGpu,
   transcribeCppPackages,
   TRANSCRIBE_CPP_VERSION,
 } from "../deps/transcribe-cpp.js";
@@ -73,6 +74,101 @@ export interface SetupPlan {
 
 const PATH_NOTE = "If your installer changed PATH, restart the terminal before retrying if discovery still fails.";
 
+export interface BackendAvailabilityHint {
+  name: string;
+  available: boolean;
+}
+
+export interface BackendRecommendation {
+  backend: string;
+  reason: string;
+  ranked: Array<{ name: string; reason: string }>;
+}
+
+export interface RecommendEnvironment {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  hasNvidia?: boolean;
+  hasUv?: boolean;
+  hasBrew?: boolean;
+}
+
+const PREFERRED_READY_LOCAL_BACKENDS = [
+  "transcribe-cpp",
+  "faster-whisper",
+  "whisper-cpp",
+  "parakeet",
+  "whisper-local",
+  "granite",
+  "voxtral",
+] as const;
+
+/**
+ * Recommend the best transcription backend for this machine, preferring an
+ * already-ready local engine (modern/fast ones first) and otherwise ranking by
+ * hardware and available package managers.
+ */
+export async function recommendBackend(
+  backends?: BackendAvailabilityHint[],
+  env?: RecommendEnvironment,
+): Promise<BackendRecommendation> {
+  const platform = env?.platform ?? process.platform;
+  const [hasNvidia, hasUv, hasBrew] = await Promise.all([
+    env?.hasNvidia !== undefined ? Promise.resolve(env.hasNvidia) : hasNvidiaGpu(),
+    env?.hasUv !== undefined ? Promise.resolve(env.hasUv) : checkCommand("uv", ["--version"]).then((s) => s.available),
+    env?.hasBrew !== undefined
+      ? Promise.resolve(env.hasBrew)
+      : platform === "darwin"
+        ? checkCommand("brew", ["--version"]).then((s) => s.available)
+        : Promise.resolve(false),
+  ]);
+
+  const ranked: Array<{ name: string; reason: string }> = [];
+  const seen = new Set<string>();
+  const add = (name: string, reason: string) => {
+    if (seen.has(name)) return;
+    seen.add(name);
+    ranked.push({ name, reason });
+  };
+
+  if (backends && backends.length > 0) {
+    const readySet = new Set(backends.filter((b) => b.available).map((b) => b.name));
+    for (const name of PREFERRED_READY_LOCAL_BACKENDS) {
+      if (readySet.has(name)) {
+        add(name, "Already installed and ready on this machine");
+      }
+    }
+  }
+
+  if (hasNvidia) {
+    add("transcribe-cpp", "Fast native GGUF engine with NVIDIA CUDA acceleration (Cohere Transcribe 2 & Parakeet Ultra)");
+    add("faster-whisper", "Fast CTranslate2 Whisper engine with CUDA support");
+    add("parakeet", "NVIDIA NeMo Parakeet TDT, optimized for NVIDIA GPUs");
+    add("whisper-local", "Standard OpenAI Whisper CLI (heavier PyTorch install)");
+    add("whisper-api", "Cloud OpenAI API — zero local setup (requires OPENAI_API_KEY)");
+  } else if (platform === "darwin") {
+    if (hasBrew && !hasUv) {
+      add("whisper-cpp", "Native whisper.cpp with Metal acceleration via Homebrew (no Python required)");
+      add("transcribe-cpp", "Fast native GGUF engine (Cohere Transcribe 2 & Parakeet Ultra)");
+    } else {
+      add("transcribe-cpp", "Fast native GGUF engine (Cohere Transcribe 2 & Parakeet Ultra)");
+      add("whisper-cpp", "Native whisper.cpp with Metal acceleration via Homebrew (no Python required)");
+    }
+    add("faster-whisper", "Fast CTranslate2 Whisper engine");
+    add("whisper-local", "Standard OpenAI Whisper CLI (heavier PyTorch install)");
+    add("whisper-api", "Cloud OpenAI API — zero local setup (requires OPENAI_API_KEY)");
+  } else {
+    add("transcribe-cpp", "Fast native GGUF engine (Cohere Transcribe 2 & Parakeet Ultra; lighter than PyTorch Whisper)");
+    add("faster-whisper", "Fast CTranslate2 Whisper with INT8 CPU acceleration");
+    add("whisper-cpp", "Native C++ whisper.cpp with quantized models (no Python)");
+    add("whisper-local", "Standard OpenAI Whisper CLI (heavier PyTorch install)");
+    add("whisper-api", "Cloud OpenAI API — zero local setup (requires OPENAI_API_KEY)");
+  }
+
+  const top = ranked[0]!;
+  return { backend: top.name, reason: top.reason, ranked };
+}
+
 export async function availableInstallOptions(options: InstallOption[]): Promise<InstallOption[]> {
   const statuses = await Promise.all(
     options.map((option) => checkCommand(option.availabilityCommand, option.availabilityArgs ?? ["--version"])),
@@ -80,15 +176,15 @@ export async function availableInstallOptions(options: InstallOption[]): Promise
   return options.filter((_, index) => statuses[index]!.available);
 }
 
-function ffmpegInstallOptions(): InstallOption[] {
-  if (process.platform === "win32") {
+export function ffmpegInstallOptions(platform: NodeJS.Platform = process.platform): InstallOption[] {
+  if (platform === "win32") {
     return [
       {
         id: "winget",
         label: "Install FFmpeg with winget",
         command: "winget",
-        args: ["install", "--id", "Gyan.FFmpeg", "-e"],
-        display: "winget install --id Gyan.FFmpeg -e",
+        args: ["install", "--id", "Gyan.FFmpeg", "-e", "--accept-source-agreements", "--accept-package-agreements"],
+        display: "winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements",
         availabilityCommand: "winget",
       },
       {
@@ -102,7 +198,7 @@ function ffmpegInstallOptions(): InstallOption[] {
     ];
   }
 
-  if (process.platform === "darwin") {
+  if (platform === "darwin") {
     return [{
       id: "brew",
       label: "Install FFmpeg with Homebrew",
@@ -143,7 +239,7 @@ function ffmpegInstallOptions(): InstallOption[] {
 
 function ffmpegManualCommands(): string[] {
   if (process.platform === "win32") {
-    return ["winget install --id Gyan.FFmpeg -e", "scoop install ffmpeg"];
+    return ["winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements", "scoop install ffmpeg"];
   }
   if (process.platform === "darwin") {
     return ["brew install ffmpeg"];
@@ -487,7 +583,17 @@ export async function buildSetupPlan(name: string): Promise<SetupPlan> {
   const key = name.trim().toLowerCase();
   if (key === "ffmpeg") {
     const target = { kind: "dependency" as const, name: "ffmpeg", displayName: "FFmpeg", experimental: false };
-    return { target, ffmpeg: ffmpegPart, tool: ffmpegPart, ready: ffmpegPart.ready };
+    return {
+      target,
+      ffmpeg: ffmpegPart,
+      tool: {
+        ready: true,
+        status: { available: true, name: "ffmpeg" },
+        options: [],
+        manualCommands: [],
+      },
+      ready: ffmpegPart.ready,
+    };
   }
 
   const enhancer = getEnhancer(key);
@@ -640,6 +746,13 @@ async function buildBackendPart(backend: TranscriptionBackend): Promise<{ tool: 
   }
 }
 
+export function formatAvailableDetails(version?: string, command?: string): string {
+  const parts: string[] = [];
+  if (version) parts.push(version);
+  if (command) parts.push(version ? `via ${command}` : command);
+  return parts.length > 0 ? ` (${parts.join(" ")})` : "";
+}
+
 export function toInstallChoice(option: InstallOption, group: "ffmpeg" | "tool"): InstallChoice {
   return {
     id: option.id,
@@ -689,7 +802,15 @@ export async function runInstallOption(option: InstallOption, onLine: (line: str
     reject: false,
     stdin: "ignore",
   });
-  void (async () => {
+  const tail: string[] = [];
+  const recordLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    tail.push(trimmed);
+    if (tail.length > 5) tail.shift();
+    onLine(line);
+  };
+  const reader = (async () => {
     if (!subprocess.all) return;
     let pending = "";
     for await (const chunk of subprocess.all) {
@@ -698,24 +819,25 @@ export async function runInstallOption(option: InstallOption, onLine: (line: str
       while (newlineAt >= 0) {
         const line = pending.slice(0, newlineAt).replace(/\r$/, "");
         pending = pending.slice(newlineAt + 1);
-        if (line.trim()) onLine(line);
+        if (line.trim()) recordLine(line);
         newlineAt = pending.indexOf("\n");
       }
     }
-    if (pending.trim()) onLine(pending.trim());
+    if (pending.trim()) recordLine(pending.trim());
   })().catch(() => undefined);
 
-  const result = await subprocess;
+  const [result] = await Promise.all([subprocess, reader]);
   if (result.exitCode !== 0) {
-    return { ok: false, message: `Installer failed with exit code ${result.exitCode}.` };
+    const detail = tail.length > 0 ? `: ${tail[tail.length - 1]}` : ".";
+    return { ok: false, message: `Installer failed with exit code ${result.exitCode}${detail}` };
   }
   return { ok: true };
 }
 
 /**
  * Run one install option of a target's plan without prompts. Refuses sudo
- * options (they need a terminal password prompt) and invalidates the probe
- * caches on success so the next readiness check sees the new install.
+ * options (they need a terminal password prompt) and always invalidates probe
+ * caches afterwards so partial or follow-up failures never leave stale state.
  */
 export async function runSetupInstall(target: string, choiceId: string, onLine: (line: string) => void): Promise<{ ok: boolean; message?: string }> {
   const plan = await buildSetupPlan(target);
@@ -727,20 +849,20 @@ export async function runSetupInstall(target: string, choiceId: string, onLine: 
     return { ok: false, message: `'${option.display}' needs a terminal for a password prompt. Run it yourself, then check again.` };
   }
 
-  const result = await runInstallOption(option, onLine);
-  if (!result.ok) return result;
+  try {
+    const result = await runInstallOption(option, onLine);
+    if (!result.ok) return result;
 
-  if (option.followUp) {
-    const followUpResult = await runInstallOption(option.followUp, onLine);
-    if (!followUpResult.ok) {
-      return { ok: false, message: `Install succeeded, but the follow-up failed: ${followUpResult.message ?? "unknown error"}` };
+    if (option.followUp) {
+      const followUpResult = await runInstallOption(option.followUp, onLine);
+      if (!followUpResult.ok) {
+        return { ok: false, message: `Install succeeded, but the follow-up failed: ${followUpResult.message ?? "unknown error"}` };
+      }
     }
-  }
 
-  // Discovery results cached before the install are now stale; drop them so
-  // the readiness check below and the next doctor/transcribe run see the
-  // freshly installed tool.
-  await invalidateProbeCache();
-  resetFfmpegCheck();
-  return { ok: true };
+    return { ok: true };
+  } finally {
+    await invalidateProbeCache();
+    resetFfmpegCheck();
+  }
 }

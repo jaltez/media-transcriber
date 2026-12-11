@@ -3,8 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import pc from "picocolors";
-import { ExitCode } from "../types/index.js";
-import { ENHANCER_IDS } from "../types/index.js";
+import { BACKEND_IDS, ENHANCER_IDS, ExitCode } from "../types/index.js";
 import { listBackends, registerBuiltinBackends } from "../backends/registry.js";
 
 /** Environment variable that moves the settings file (tests, portable setups). */
@@ -29,10 +28,12 @@ export function settingsPath(): string {
 
 const outputFormatSchema = z.enum(["txt", "srt"]);
 
+export const TRANSCRIBE_ENHANCERS = ["none", ...ENHANCER_IDS] as const;
+
 export const settingsSchema = z.object({
   transcribe: z
     .object({
-      backend: z.string().default("whisper-local"),
+      backend: z.enum(BACKEND_IDS).default("whisper-local"),
       model: z.string().default(""),
       language: z.string().default(""),
       style: z.enum(["clean", "verbatim"]).default("clean"),
@@ -82,14 +83,15 @@ export function parseSettings(raw: unknown): Settings {
   return result.data;
 }
 
-/** Read the settings file. A missing file yields the defaults; a broken one throws SettingsError. */
-export async function loadSettings(file: string = settingsPath()): Promise<Settings> {
+/** Read raw JSON object from settings file, or {} when missing. Throws SettingsError on I/O or JSON errors. */
+export async function loadRawSettings(file: string = settingsPath()): Promise<Record<string, unknown>> {
   let text: string;
   try {
     text = await readFile(file, "utf-8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { ...DEFAULT_SETTINGS };
-    throw new SettingsError("not valid JSON");
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return {};
+    throw new SettingsError(`cannot read file (${code ?? (err instanceof Error ? err.message : String(err))})`);
   }
   let raw: unknown;
   try {
@@ -97,15 +99,103 @@ export async function loadSettings(file: string = settingsPath()): Promise<Setti
   } catch {
     throw new SettingsError("not valid JSON");
   }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new SettingsError("must be a JSON object");
+  }
+  return raw as Record<string, unknown>;
+}
+
+/** Read the settings file. A missing file yields the defaults; a broken one throws SettingsError. */
+export async function loadSettings(file: string = settingsPath()): Promise<Settings> {
+  const raw = await loadRawSettings(file);
+  if (Object.keys(raw).length === 0) return structuredClone(DEFAULT_SETTINGS);
   return parseSettings(raw);
 }
 
-/** Write the settings atomically (tmp file + rename) so a crash never truncates it. */
+/** Read settings, falling back to defaults on SettingsError so diagnostic commands still run. */
+export async function loadSettingsOrDefaults(
+  file: string = settingsPath(),
+): Promise<{ settings: Settings; error?: SettingsError }> {
+  try {
+    return { settings: await loadSettings(file) };
+  } catch (err) {
+    if (err instanceof SettingsError) {
+      return { settings: structuredClone(DEFAULT_SETTINGS), error: err };
+    }
+    throw err;
+  }
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, i) => v === b[i]);
+  }
+  return false;
+}
+
+/** Strip keys equal to DEFAULT_SETTINGS so config.json stores only overrides. */
+export function compactSettings(settings: Settings): Record<string, unknown> {
+  const validated = parseSettings(settings);
+  const out: Record<string, unknown> = {};
+  for (const section of ["transcribe", "enhance", "enhanceOptions", "tui"] as const) {
+    const currentSection = validated[section] as Record<string, unknown>;
+    const defaultSection = DEFAULT_SETTINGS[section] as Record<string, unknown>;
+    const diff: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(currentSection)) {
+      if (!valuesEqual(v, defaultSection[k])) diff[k] = v;
+    }
+    if (Object.keys(diff).length > 0) out[section] = diff;
+  }
+  return out;
+}
+
+/** Return dotted keys whose current value differs from DEFAULT_SETTINGS. */
+export function customizedSettingKeys(settings: Settings): string[] {
+  return SETTINGS_KEYS
+    .filter((def) => !valuesEqual(settingsValue(settings, def.key), def.default))
+    .map((def) => def.key);
+}
+
+/** Write validated sparse settings atomically (tmp file + rename) so a crash never truncates it. */
 export async function saveSettings(settings: Settings, file: string = settingsPath()): Promise<void> {
+  const compact = compactSettings(settings);
   await mkdir(dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;
-  await writeFile(tmp, JSON.stringify(settings, null, 2) + "\n", "utf-8");
+  await writeFile(tmp, JSON.stringify(compact, null, 2) + "\n", "utf-8");
   await rename(tmp, file);
+}
+
+/** Assign a dotted key path on a settings object (creating intermediate objects if needed). */
+export function setSettingKey(target: Record<string, unknown>, key: string, value: unknown): void {
+  const parts = key.split(".");
+  let current: Record<string, unknown> = target;
+  for (const part of parts.slice(0, -1)) {
+    const next = current[part];
+    if (next === null || typeof next !== "object" || Array.isArray(next)) {
+      current[part] = {};
+    }
+    current = current[part] as Record<string, unknown>;
+  }
+  const leaf = parts[parts.length - 1]!;
+  if (value === undefined) delete current[leaf];
+  else current[leaf] = value;
+}
+
+/**
+ * Repair or update one key in the settings file, even when the existing file
+ * has an invalid value on that key. Still rejects invalid JSON syntax.
+ */
+export async function updateSettingKey(
+  key: string,
+  value: unknown,
+  file: string = settingsPath(),
+): Promise<Settings> {
+  const raw = await loadRawSettings(file);
+  setSettingKey(raw, key, value);
+  const validated = parseSettings(raw);
+  await saveSettings(validated, file);
+  return validated;
 }
 
 export function explainSettingsError(error: SettingsError): string {
@@ -124,7 +214,11 @@ export async function loadSettingsForCli(json: boolean): Promise<Settings> {
     if (err instanceof SettingsError) {
       const message = explainSettingsError(err);
       if (json) {
-        console.log(JSON.stringify({ error: "config_error", message }));
+        const payload = `${JSON.stringify({ error: "config_error", message })}\n`;
+        await new Promise<void>((resolve) => {
+          if (process.stdout.write(payload)) resolve();
+          else process.stdout.once("drain", () => resolve());
+        });
       } else {
         console.error(pc.red(message));
       }
@@ -133,7 +227,6 @@ export async function loadSettingsForCli(json: boolean): Promise<Settings> {
     throw err;
   }
 }
-
 /**
  * Resolve one option: the explicit CLI flag wins, then the saved setting,
  * then the built-in fallback.
@@ -241,7 +334,11 @@ export const SETTINGS_KEYS: readonly SettingsKeyDef[] = [
   { key: "transcribe.outputDir", parse: parseTrimmed, default: DEFAULT_SETTINGS.transcribe.outputDir },
   { key: "transcribe.device", parse: parseEnum("transcribe.device", ["auto", "cuda", "cpu"]), default: DEFAULT_SETTINGS.transcribe.device },
   { key: "transcribe.splitThreshold", parse: parsePositiveInt, default: DEFAULT_SETTINGS.transcribe.splitThreshold },
-  { key: "transcribe.enhancer", parse: parseEnum("transcribe.enhancer", ["none", ...ENHANCER_IDS]), default: DEFAULT_SETTINGS.transcribe.enhancer },
+  { key: "transcribe.enhancer", parse: (value: string) => {
+    const v = value.trim().toLowerCase();
+    if (v === "off") return "none";
+    return parseEnum("transcribe.enhancer", TRANSCRIBE_ENHANCERS)(v);
+  }, default: DEFAULT_SETTINGS.transcribe.enhancer },
   { key: "transcribe.enhanceProfile", parse: parseEnum("transcribe.enhanceProfile", ["asr", "master"]), default: DEFAULT_SETTINGS.transcribe.enhanceProfile },
   { key: "enhance.engine", parse: parseEnum("enhance.engine", ENHANCER_IDS), default: DEFAULT_SETTINGS.enhance.engine },
   { key: "enhance.profile", parse: parseEnum("enhance.profile", ["asr", "master"]), default: DEFAULT_SETTINGS.enhance.profile },

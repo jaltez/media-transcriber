@@ -61,6 +61,8 @@ export async function splitAudio(
     const outputFile = join(outputFolder, `${prefix}_part${partNum}${ext}`);
 
     const args = [
+      "-hide_banner",
+      "-loglevel", "error",
       "-i", inputFile,
       "-ss", String(startTime),
     ];

@@ -11,6 +11,13 @@ export interface FfmpegStatus {
 // enhancer, and transcribe's preflight never spawn ffmpeg twice in a run.
 let ffmpegCheck: Promise<FfmpegStatus> | null = null;
 
+/** Extract concise version number from ffmpeg/ffprobe banner output. */
+function shortFfmpegVersion(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const match = raw.match(/\bversion\s+([^\s]+)/i);
+  return match?.[1] ?? raw;
+}
+
 /** Check both ffmpeg and ffprobe availability */
 export function checkFfmpeg(): Promise<FfmpegStatus> {
   ffmpegCheck ??= withProbeCache(
@@ -21,12 +28,13 @@ export function checkFfmpeg(): Promise<FfmpegStatus> {
         checkCommand("ffmpeg", "-version"),
         checkCommand("ffprobe", "-version"),
       ]);
+      if (ffmpeg.available && ffmpeg.version) ffmpeg.version = shortFfmpegVersion(ffmpeg.version);
+      if (ffprobe.available && ffprobe.version) ffprobe.version = shortFfmpegVersion(ffprobe.version);
       return { ffmpeg, ffprobe };
     },
   );
   return ffmpegCheck;
 }
-
 /** Reset the in-process memo (used by tests). */
 export function resetFfmpegCheck(): void {
   ffmpegCheck = null;

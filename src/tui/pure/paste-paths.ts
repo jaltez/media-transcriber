@@ -1,5 +1,5 @@
-import { SUPPORTED_EXTENSIONS } from "../../types/index.js";
-
+import { homedir } from "node:os";
+import { isSupportedMediaPath } from "./queue.js";
 /**
  * Parse pasted/dropped terminal text into file paths.
  *
@@ -34,10 +34,17 @@ function unquote(token: string): string {
   return trimmed;
 }
 
-function isSupportedMediaFile(path: string): boolean {
-  const dot = path.lastIndexOf(".");
-  if (dot === -1) return false;
-  return (SUPPORTED_EXTENSIONS as readonly string[]).includes(path.slice(dot).toLowerCase());
+/** Expand a leading `~` or `~/` (or `~\`) to the user's home directory. */
+export function expandHome(path: string, home: string = homedir()): string {
+  if (path === "~") return home;
+  if (path.startsWith("~/") || path.startsWith("~\\")) {
+    return `${home}${path.slice(1)}`;
+  }
+  return path;
+}
+
+function normalizeToken(token: string): string {
+  return expandHome(unquote(token));
 }
 
 /**
@@ -52,9 +59,9 @@ export function splitPathTokens(text: string, probes: PasteProbes): string[] {
 
   const tokens: string[] = [];
   for (const line of lines) {
-    const parts = line.split(/\s+/).map(unquote).filter(Boolean);
+    const parts = line.split(/\s+/).map(normalizeToken).filter(Boolean);
     if (parts.length <= 1) {
-      tokens.push(unquote(line));
+      tokens.push(normalizeToken(line));
       continue;
     }
     // Space-separated: treat as multiple paths only when every part exists;
@@ -62,12 +69,11 @@ export function splitPathTokens(text: string, probes: PasteProbes): string[] {
     if (parts.every((part) => probes.exists(part))) {
       tokens.push(...parts);
     } else {
-      tokens.push(unquote(line));
+      tokens.push(normalizeToken(line));
     }
   }
   return [...new Set(tokens)];
 }
-
 export function parsePastedPaths(text: string, probes: PasteProbes): ParsedPaste {
   const files: string[] = [];
   const dirs: string[] = [];
@@ -79,7 +85,7 @@ export function parsePastedPaths(text: string, probes: PasteProbes): ParsedPaste
       continue;
     }
     if (probes.isFile(token)) {
-      if (isSupportedMediaFile(token)) {
+      if (isSupportedMediaPath(token)) {
         files.push(token);
       } else {
         rejected.push(token);

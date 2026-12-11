@@ -15,12 +15,16 @@ export function isQualityPreset(value: string): value is QualityPreset {
   return (QUALITY_PRESETS as readonly string[]).includes(value);
 }
 
+export function hasPresetSupport(backendName: string): boolean {
+  return (WHISPER_MODEL_BACKENDS as readonly string[]).includes(backendName);
+}
+
 export function modelForPreset(
   preset: QualityPreset,
   backendName: string,
   backendDefaultModel: string,
 ): string {
-  if ((WHISPER_MODEL_BACKENDS as readonly string[]).includes(backendName)) {
+  if (hasPresetSupport(backendName)) {
     return LOCAL_PRESET_MODELS[preset];
   }
 

@@ -44,7 +44,7 @@ import {
   type QueueItem,
 } from "./pure/queue.js";
 import { startCli, openInSystemApp, type CliProcess, type CliStarter } from "./child.js";
-import { BINDINGS, COMMANDS, hintsFor, lookup, normalizeKey, type Context } from "./commands.js";
+import { BINDINGS, COMMANDS, hintsFor, lookup, normalizeKey, type AvailabilityState, type Context } from "./commands.js";
 import { OverlayHost, type OverlayState } from "./overlays.js";
 import { NAV, PALETTES, resolveTheme, SPINNER_FRAMES, SYM, toneColor, type ScreenId, type Tone } from "./theme.js";
 import { ListView, setPaneFocus, type Rect, type UiCtx } from "./widgets.js";
@@ -75,7 +75,6 @@ export interface AppState {
   settings: Settings;
   cwd: string;
   dirEntries: DirEntry[];
-  dirError: boolean;
   showAllFiles: boolean;
   filterMode: boolean;
   filter: string;
@@ -92,7 +91,8 @@ export interface AppState {
   scan: ScanState;
   install: { target: string; plan: SetupPlanJson | null; status: "idle" | "loading" | "ready" | "error"; log: string[] };
   update: { status: "idle" | "checking" | "error" | "available" | "installed"; report: UpdateReport | null };
-  installLog: string[];
+  setupTarget?: string;
+  runCancelled: boolean;
   logs: string[];
   lastRunSummary: string;
   lastRunTone: Tone;
@@ -104,6 +104,7 @@ export interface ScreenHost {
   state: AppState;
   ctx: UiCtx;
   setScreen(id: ScreenId): void;
+  openSetupFor(target: string): void;
   focus(pane: string): void;
   toast(text: string, tone?: Tone): void;
   startJob(
@@ -113,7 +114,7 @@ export interface ScreenHost {
     onStderrLine?: (line: string) => void,
   ): CliProcess | null;
   cancelJob(): void;
-  refreshDoctor(): void;
+  refreshDoctor(opts?: { noCache?: boolean }): void;
   updateSettings(mutate: (draft: Settings) => void): void;
   syncForms(): void;
   openOverlay(o: OverlayState): void;
@@ -136,12 +137,12 @@ export interface Screen {
   destroy(): void;
   render(): void;
   onEnter(): void;
+  onBlur?(): void;
   commands(): Record<string, () => void>;
   /** True while the browser search input owns typing (workbench filter). */
   rawKeysActive?(): boolean;
   badge(): { text: string; tone: Tone } | null;
 }
-
 export interface TuiApp {
   /** Resolves when the UI is destroyed; value is the process exit code. */
   exited: Promise<number>;
@@ -156,10 +157,18 @@ export interface TuiApp {
   };
 }
 
+const PANE_LABELS: Record<string, string> = {
+  rail: "Nav",
+  files: "Files",
+  queue: "Queue",
+  options: "Options",
+  list: "List",
+  actions: "Actions",
+};
+
 function contextOf(screen: ScreenId): Context {
   return screen === "transcribe" || screen === "enhance" ? "workbench" : screen;
 }
-
 /**
  * Build the TUI on an existing renderer (createCliRenderer in production,
  * createTestRenderer in tests).
@@ -167,9 +176,10 @@ function contextOf(screen: ScreenId): Context {
 export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiDeps = {}): TuiApp {
   let loadCounter = 0;
   let destroyed = false;
-  let toastTimer: ReturnType<typeof setTimeout> | undefined;
-  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let toastTimer: NodeJS.Timeout | undefined;
+  let saveTimer: NodeJS.Timeout | undefined;
   let spinnerFrame = 0;
+  let runRenderTick = 0;
   let currentScreen: Screen | null = null;
   let currentRoot: BoxRenderable | null = null;
   let jobProcess: CliProcess | null = null;
@@ -185,7 +195,6 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     settings: initialSettings,
     cwd: startDir,
     dirEntries: [],
-    dirError: false,
     showAllFiles: false,
     filterMode: false,
     filter: "",
@@ -202,14 +211,13 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     scan: { status: "idle", report: null, deep: false, verified: false, others: false },
     install: { target: "", plan: null, status: "idle", log: [] },
     update: { status: "idle", report: null },
-    installLog: [],
+    runCancelled: false,
     logs: ["Ready."],
     lastRunSummary: "",
     lastRunTone: "dim",
     run: { active: false, mode: "transcribe", total: 0, done: 0, startedAt: 0, fileFraction: 0, lastStep: "" },
     toast: null,
   };
-
   const ctx: UiCtx = {
     renderer,
     palette: () => PALETTES[state.themeName],
@@ -240,7 +248,12 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
   titleBar.add(jobText);
 
   const contentRow = new BoxRenderable(renderer, { flexDirection: "row", flexGrow: 1 });
-  const railColumn = new BoxRenderable(renderer, { flexDirection: "column", width: 16, height: 5 });
+  const railColumn = new BoxRenderable(renderer, {
+    flexDirection: "column",
+    width: renderer.width < 96 ? 14 : 16,
+    marginRight: 0,
+    height: 5,
+  });
   const screenHostBox = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
   contentRow.add(railColumn);
   contentRow.add(screenHostBox);
@@ -253,27 +266,38 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
 
   const overlayHost = new OverlayHost(renderer, () => PALETTES[state.themeName], ctx);
   overlayHost.wireActions(copyText, openPath);
+  overlayHost.wireQuit(() => void shutdown());
 
   // --- Rail ------------------------------------------------------------------
   const railView = new ListView(ctx, {
     id: "nav",
     box: railColumn,
     visible: () => 5,
+    focused: () => state.focus === "rail",
     onActivate: (index) => {
       const entry = NAV[index];
-      if (entry) setScreen(entry.id);
+      if (!entry) return;
+      if (entry.id !== state.screen) setScreen(entry.id);
+      else if (currentScreen?.panes[0]) focus(currentScreen.panes[0]);
     },
+    onFocusRequest: () => focus("rail"),
   });
 
   function railRows() {
+    const railFocused = state.focus === "rail";
     return NAV.map((entry) => {
       const active = state.screen === entry.id;
-      const badge = active ? currentScreen?.badge() ?? null : null;
+      const badge = screens.get(entry.id)?.badge() ?? null;
       return {
-        marker: active ? SYM.navActive : undefined,
+        marker: active ? (railFocused ? SYM.cursor : SYM.navActive) : undefined,
+        markerTone: (active && railFocused ? "accent" : "dim") as Tone,
         cells: [
-          { text: entry.icon, tone: (active ? "accent" : "dim") as Tone },
-          { text: entry.label, tone: (active ? "fg" : "dim") as Tone, bold: active },
+          { text: entry.icon, tone: (active && railFocused ? "accent" : "dim") as Tone },
+          {
+            text: entry.label,
+            tone: (active ? (railFocused ? "accent" : "fg") : (railFocused ? "fg" : "dim")) as Tone,
+            bold: active,
+          },
         ],
         right: badge ? { text: badge.text, tone: badge.tone } : undefined,
       };
@@ -281,9 +305,8 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
   }
 
   function renderRail(): void {
-    railView.setRows(railRows());
     const activeIndex = NAV.findIndex(entry => entry.id === state.screen);
-    if (activeIndex >= 0 && railView.cursor !== activeIndex) railView.setCursor(activeIndex);
+    railView.setRows(railRows(), activeIndex >= 0 ? activeIndex : 0);
   }
 
   // --- Toast, log, small helpers ----------------------------------------------
@@ -339,6 +362,7 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
   function stagePaths(paths: string[]): number {
     const result = stageInto(state.items, paths, fileSizeOf);
     state.items = result.items;
+    renderStatusBar();
     currentScreen?.render();
     return result.added.length;
   }
@@ -386,6 +410,9 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
   }
 
   renderer.keyInput.on("paste", (event: PasteEvent) => {
+    if (destroyed) return;
+    if (overlayHost.current !== null) return;
+    if (currentScreen?.rawKeysActive?.() === true) return;
     handlePastedText(new TextDecoder().decode(event.bytes));
   });
 
@@ -396,7 +423,6 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     if (destroyed) return;
     if (seq !== loadCounter) return; // superseded by newer navigation
     if (entries === null) {
-      state.dirError = true;
       state.dirEntries = [];
       toast(`Can't read ${state.cwd} — going to parent`, "warn");
       const parent = dirname(state.cwd);
@@ -404,7 +430,6 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
       else currentScreen?.render();
       return;
     }
-    state.dirError = false;
     state.dirEntries = entries;
     state.filterScan = null;
     state.filter = "";
@@ -439,6 +464,7 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     state,
     ctx,
     setScreen,
+    openSetupFor,
     focus,
     toast,
     startJob,
@@ -468,10 +494,14 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
   screens.set("settings", createSettingsScreen(host));
 
   // --- Screen management ---------------------------------------------------------
-  function setScreen(id: ScreenId): void {
+  function setScreen(id: ScreenId, keepRailFocus = false): void {
     if (currentScreen?.id === id) return;
     const next = screens.get(id);
     if (!next) return;
+    if (state.filterMode) {
+      state.filterMode = false;
+      currentScreen?.onBlur?.();
+    }
     if (currentRoot && currentScreen) {
       screenHostBox.remove(currentRoot);
       currentScreen.destroy();
@@ -481,7 +511,7 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     screenHostBox.add(currentRoot);
     next.mount(currentRoot);
     state.screen = id;
-    state.focus = next.panes[0] ?? "rail";
+    state.focus = keepRailFocus ? "rail" : (next.panes[0] ?? "rail");
     applyFocus();
     next.onEnter();
     next.render();
@@ -489,18 +519,67 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     renderer.requestRender();
   }
 
+  function openSetupFor(target: string): void {
+    state.setupTarget = target;
+    if (state.screen === "setup") {
+      currentScreen?.onEnter();
+      currentScreen?.render();
+      renderer.requestRender();
+    } else {
+      setScreen("setup");
+    }
+  }
+
+  function availabilityState(): AvailabilityState {
+    const report = state.doctor.report;
+    let selectedUnavailable = false;
+    let hasReadyAlternative = false;
+    if (report) {
+      const depsMissing = !report.dependencies.ffmpeg.available || !report.dependencies.ffprobe.available;
+      if (state.screen === "transcribe") {
+        const backend = report.backends.find(candidate => candidate.name === state.transcribe.backend);
+        const enhancer = state.transcribe.enhancer !== "none"
+          ? report.enhancers.find(candidate => candidate.name === state.transcribe.enhancer)
+          : undefined;
+        selectedUnavailable = depsMissing || !backend || !backend.available || (enhancer !== undefined && !enhancer.available);
+        hasReadyAlternative = (!backend || !backend.available)
+          && report.backends.some(candidate => candidate.name !== state.transcribe.backend && candidate.available);
+      } else if (state.screen === "enhance") {
+        const enhancer = report.enhancers.find(candidate => candidate.name === state.enhance.enhancer);
+        selectedUnavailable = depsMissing || !enhancer || !enhancer.available;
+        hasReadyAlternative = (!enhancer || !enhancer.available)
+          && report.enhancers.some(candidate => candidate.name !== state.enhance.enhancer && candidate.available);
+      }
+    }
+    return {
+      job: state.job,
+      items: state.items,
+      doctor: report,
+      selectedUnavailable,
+      hasReadyAlternative,
+    };
+  }
+
   function applyFocus(): void {
     for (const pane of currentScreen?.panes ?? []) {
       const box = registrations.get(pane);
       if (box instanceof BoxRenderable) setPaneFocus(box, pane === state.focus, ctx.palette());
     }
+    renderRail();
     renderStatusBar();
   }
 
   function focus(pane: string): void {
     if (state.focus === pane) return;
+    let blurred = false;
+    if (state.focus === "files" && pane !== "files" && state.filterMode) {
+      state.filterMode = false;
+      currentScreen?.onBlur?.();
+      blurred = true;
+    }
     state.focus = pane;
     applyFocus();
+    if (blurred) currentScreen?.render();
     renderer.requestRender();
   }
 
@@ -508,18 +587,23 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
   function renderStatusBar(): void {
     const p = ctx.palette();
     const context = contextOf(state.screen);
-    const pane = state.focus === "rail" ? undefined : state.focus;
-    const hints = hintsFor(context, pane);
-    const right = ` ${NAV.find(entry => entry.id === state.screen)?.label ?? ""}`;
+    const hints = hintsFor(context, state.focus, availabilityState());
+    const screenLabel = NAV.find(entry => entry.id === state.screen)?.label ?? "";
+    const paneLabel = PANE_LABELS[state.focus] ?? state.focus;
+    const right = paneLabel ? ` ${screenLabel}${SYM.separator}${paneLabel}` : ` ${screenLabel}`;
     const width = Math.max(20, renderer.width - right.length - 1);
     const chunks: TextChunk[] = [];
     let used = 0;
+    let emitted = 0;
     for (const hint of hints) {
-      const piece = `${hint.key} ${hint.title}${SYM.separator}`;
+      const sep = emitted > 0 ? SYM.separator : "";
+      const piece = `${sep}${hint.key} ${hint.title}`;
       if (used + piece.length > width) break;
+      if (sep) chunks.push({ __isChunk: true, text: sep, fg: toneColor(p, "dim") });
       chunks.push({ __isChunk: true, text: hint.key, fg: toneColor(p, "accent"), attributes: 1 });
-      chunks.push({ __isChunk: true, text: ` ${hint.title}${SYM.separator}`, fg: toneColor(p, "dim") });
+      chunks.push({ __isChunk: true, text: ` ${hint.title}`, fg: toneColor(p, "dim") });
       used += piece.length;
+      emitted += 1;
     }
     chunks.push({ __isChunk: true, text: right.padStart(Math.max(1, renderer.width - used)), fg: toneColor(p, "dim") });
     statusBar.content = new StyledText(chunks);
@@ -552,13 +636,16 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     jobProcess = proc;
     state.job = { kind, label, cancel: () => proc.cancel() };
     renderJob();
+    renderStatusBar();
     currentScreen?.render();
     renderer.requestRender();
     void proc.result.then(() => {
       if (jobProcess === proc) jobProcess = null;
       state.job = null;
+      if (destroyed) return;
       renderJob();
       renderRail();
+      renderStatusBar();
       currentScreen?.render();
     });
     return proc;
@@ -566,27 +653,36 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
 
   function cancelJob(): void {
     if (!state.job) return;
+    if (state.job.kind === "run") state.runCancelled = true;
     state.job.cancel();
     toast("Stopping…", "dim");
   }
 
-  function refreshDoctor(): void {
+  function refreshDoctor(opts?: { noCache?: boolean }): void {
+    if (doctorProcess) {
+      if (!opts?.noCache) return;
+      const stale = doctorProcess;
+      doctorProcess = null;
+      stale.cancel();
+    }
     state.doctor = { ...state.doctor, status: "running" };
-    const args = buildDoctorArgs();
+    const args = buildDoctorArgs({ noCache: opts?.noCache });
     const proc = cli(args);
     calls.push(args);
     doctorProcess = proc;
     void proc.result.then((result) => {
-      if (doctorProcess !== proc) return;
+      if (destroyed || doctorProcess !== proc) return;
       doctorProcess = null;
       const report = parseDoctorReport(result.stdout);
+      const detail = result.stderr?.trim().split("\n").pop();
       state.doctor = {
         status: report ? "done" : "error",
         report,
         checkedAt: Date.now(),
-        ...(report ? {} : { error: "Readiness check failed: unreadable doctor output" }),
+        ...(report ? {} : { error: detail ? `Readiness check failed: ${detail}` : "Readiness check failed: unreadable doctor output" }),
       };
       renderRail();
+      renderStatusBar();
       currentScreen?.render();
     });
     renderer.requestRender();
@@ -633,16 +729,27 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     applyTheme();
   });
 
-  renderer.on(CliRenderEvents.RESIZE, () => {
+  function applyTerminalSize(): void {
+    const targetRailWidth = renderer.width < 96 ? 14 : 16;
+    if (railColumn.width !== targetRailWidth) {
+      railColumn.width = targetRailWidth;
+    }
     const tooSmall = renderer.width < 80 || renderer.height < 20;
     if (tooSmall) {
-      if (overlayHost.current?.kind !== "toosmall") {
-        overlayHost.open({ kind: "toosmall", width: renderer.width, height: renderer.height });
-      }
+      overlayHost.open({ kind: "toosmall", width: renderer.width, height: renderer.height });
     } else if (overlayHost.current?.kind === "toosmall") {
       overlayHost.close();
-      currentScreen?.render();
+    } else if (overlayHost.current) {
+      overlayHost.relayout();
     }
+    renderRail();
+    renderStatusBar();
+    currentScreen?.render();
+    renderer.requestRender();
+  }
+
+  renderer.on(CliRenderEvents.RESIZE, () => {
+    applyTerminalSize();
   });
 
   // --- Key dispatch ---------------------------------------------------------------------
@@ -656,8 +763,17 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     if (!screen) return;
     const name = normalizeKey(key);
     if (screen.rawKeysActive?.() === true) {
-      // The search input owns typing; only these keys reach the dispatcher.
-      if (name === "tab" || name === "shift+tab" || name === "escape" || name === "return") {
+      // The search input owns typing; only navigation and exit keys reach the dispatcher.
+      if (
+        name === "tab"
+        || name === "shift+tab"
+        || name === "escape"
+        || name === "return"
+        || name === "up"
+        || name === "down"
+        || name === "pageup"
+        || name === "pagedown"
+      ) {
         dispatch(name, screen);
       }
       return;
@@ -671,15 +787,25 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     },
     "app.palette": () => {
       const context = contextOf(state.screen);
+      const availability = availabilityState();
       const seen = new Set<string>();
       const candidates: Array<{ id: string; title: string; keys: string; run(): void }> = [];
       for (const binding of BINDINGS) {
+        if (binding.pane === "rail") continue;
         if (binding.context !== "global" && binding.context !== context) continue;
+        if (binding.command === "app.palette" || binding.command.startsWith("list.")) continue;
         const command = COMMANDS.find(candidate => candidate.id === binding.command);
         if (!command || seen.has(command.id)) continue;
-        if (command.available && !command.available({ job: state.job, items: state.items, doctor: state.doctor.report })) continue;
+        if (command.available && !command.available(availability)) continue;
         seen.add(command.id);
-        const keys = BINDINGS.filter(candidate => candidate.command === command.id).slice(0, 2).map(candidate => candidate.key).join(", ");
+        const keys = [...new Set(
+          BINDINGS
+            .filter(candidate =>
+              candidate.command === command.id
+              && candidate.pane !== "rail"
+              && (candidate.context === "global" || candidate.context === context))
+            .map(candidate => candidate.key),
+        )].slice(0, 2).join(", ");
         candidates.push({
           id: command.id,
           title: command.title,
@@ -717,11 +843,42 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     "run.cancel": () => cancelJob(),
   };
 
+  function selectRailIndex(index: number): void {
+    const clamped = Math.min(Math.max(0, index), NAV.length - 1);
+    const entry = NAV[clamped];
+    if (!entry) return;
+    if (entry.id !== state.screen) {
+      setScreen(entry.id, true);
+    } else {
+      railView.setCursor(clamped);
+      renderStatusBar();
+      renderer.requestRender();
+    }
+  }
+
+  const railCommandHandlers: Record<string, () => void> = {
+    "list.up": () => selectRailIndex(railView.cursor - 1),
+    "list.down": () => selectRailIndex(railView.cursor + 1),
+    "list.home": () => selectRailIndex(0),
+    "list.end": () => selectRailIndex(NAV.length - 1),
+    "rail.enter": () => {
+      const firstPane = currentScreen?.panes[0];
+      if (firstPane) focus(firstPane);
+    },
+    "files.open": () => {
+      const firstPane = currentScreen?.panes[0];
+      if (firstPane) focus(firstPane);
+    },
+  };
+
   function dispatch(name: string, screen: Screen): void {
     const context = contextOf(state.screen);
-    const pane = state.focus === "rail" ? undefined : state.focus;
-    const command = lookup(context, pane, name);
+    const command = lookup(context, state.focus, name);
     if (!command) return;
+    if (state.focus === "rail" && railCommandHandlers[command.id]) {
+      railCommandHandlers[command.id]!();
+      return;
+    }
     const handler = screen.commands()[command.id] ?? appCommandHandlers[command.id];
     handler?.();
   }
@@ -738,12 +895,27 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     if (destroyed || !state.job) return;
     spinnerFrame = (spinnerFrame + 1) % SPINNER_FRAMES.length;
     renderJob();
+    if (state.run.active) {
+      runRenderTick = (runRenderTick + 1) % 4;
+      if (runRenderTick === 0) currentScreen?.render();
+    } else {
+      runRenderTick = 0;
+    }
     renderer.requestRender();
   }, 120);
+
+  const { promise: exited, resolve: resolveExited } = Promise.withResolvers<number>();
+  let exitedResolved = false;
+  function finishExit(code = 0): void {
+    if (exitedResolved) return;
+    exitedResolved = true;
+    resolveExited(code);
+  }
 
   async function shutdown(): Promise<void> {
     if (destroyed) return;
     destroyed = true;
+    state.runCancelled = true;
     clearTimeout(toastTimer);
     clearTimeout(saveTimer);
     clearInterval(spinnerTimer);
@@ -756,23 +928,23 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
     jobProcess?.cancel();
     doctorProcess?.cancel();
     renderer.destroy();
+    finishExit(0);
   }
 
   renderer.on("destroy", () => {
+    const wasDestroyed = destroyed;
     destroyed = true;
+    state.runCancelled = true;
+    clearTimeout(toastTimer);
+    clearTimeout(saveTimer);
+    clearInterval(spinnerTimer);
     jobProcess?.cancel();
     doctorProcess?.cancel();
+    if (!wasDestroyed) finishExit(0);
   });
 
-  const { promise: exited, resolve: resolveExited } = Promise.withResolvers<number>();
-  const exitCheck = setInterval(() => {
-    if (destroyed) {
-      clearInterval(exitCheck);
-      resolveExited(0);
-    }
-  }, 100);
-
   setScreen("transcribe");
+  applyTerminalSize();
   void loadDir(startDir);
   refreshDoctor();
 

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   buildModelsCopyArgs,
+  buildModelsDownloadArgs,
   buildModelsForgetArgs,
+  buildModelsRemoveArgs,
   buildModelsScanArgs,
   buildModelsUseArgs,
   buildSetupInstallArgs,
@@ -9,6 +11,9 @@ import {
   buildUpdateCheckArgs,
   buildUpdateInstallArgs,
   parseModelAction,
+  parseModelDownload,
+  parseModelDownloadProgress,
+  parseModelRemove,
   parseScanReport,
   parseSetupInstallEvent,
   parseSetupPlan,
@@ -23,7 +28,7 @@ describe("argv builders", () => {
       .toEqual(["models", "scan", "--json", "--verify", "--path", "/a", "--path", "/b"]);
   });
 
-  it("builds models use, copy, and forget", () => {
+  it("builds models use, copy, forget, download, and remove", () => {
     expect(buildModelsUseArgs("parakeet-ultra", "/m/a.gguf"))
       .toEqual(["models", "use", "parakeet-ultra", "/m/a.gguf", "--json"]);
     expect(buildModelsCopyArgs("parakeet-ultra"))
@@ -32,8 +37,13 @@ describe("argv builders", () => {
       .toEqual(["models", "copy", "parakeet-ultra", "/m/a.gguf", "--json"]);
     expect(buildModelsForgetArgs("parakeet-ultra"))
       .toEqual(["models", "forget", "parakeet-ultra", "--json"]);
+    expect(buildModelsDownloadArgs("cohere-transcribe-2.0"))
+      .toEqual(["models", "download", "cohere-transcribe-2.0", "--json"]);
+    expect(buildModelsDownloadArgs("cohere-transcribe-2.0", "Q8_0"))
+      .toEqual(["models", "download", "cohere-transcribe-2.0", "--quant", "Q8_0", "--json"]);
+    expect(buildModelsRemoveArgs("cohere-transcribe-2.0"))
+      .toEqual(["models", "remove", "cohere-transcribe-2.0", "--json"]);
   });
-
   it("builds setup, install, and update calls", () => {
     expect(buildSetupPlanArgs("transcribe-cpp")).toEqual(["setup", "transcribe-cpp", "--json"]);
     expect(buildSetupInstallArgs("ffmpeg", "apt")).toEqual(["setup", "ffmpeg", "--install", "apt", "--json"]);
@@ -65,30 +75,48 @@ describe("parseScanReport", () => {
   });
 });
 
-describe("parseModelAction", () => {
+describe("parseModelAction / parseModelDownload / parseModelRemove", () => {
   it("accepts use, copy, and forget envelopes", () => {
     expect(parseModelAction('{"model":"a","path":"/p","quant":"Q8_0"}')?.path).toBe("/p");
     expect(parseModelAction('{"model":"a","copied":true,"movedPointer":"/old"}')?.movedPointer).toBe("/old");
     expect(parseModelAction('{"model":"a","forgotten":false}')?.forgotten).toBe(false);
     expect(parseModelAction('{"error":"x"}')).toBeNull();
   });
+
+  it("parses model download and remove reports and download progress events", () => {
+    expect(parseModelDownload('{"model":"cohere-transcribe-2.0","quant":"Q8_0","path":"/c/m.gguf","bytes":100,"source":"app cache","status":"downloaded"}')?.path)
+      .toBe("/c/m.gguf");
+    expect(parseModelDownload('{"error":"not_found"}')).toBeNull();
+
+    expect(parseModelRemove('{"model":"cohere-transcribe-2.0","removed":["/c/m.gguf"],"bytesFreed":100,"pointerCleared":true}'))
+      .toEqual({ model: "cohere-transcribe-2.0", removed: ["/c/m.gguf"], bytesFreed: 100, pointerCleared: true });
+    expect(parseModelRemove('{"model":"cohere-transcribe-2.0"}')).toBeNull();
+
+    expect(parseModelDownloadProgress('{"event":"model_progress","model":"cohere-transcribe-2.0","action":"download","bytes":50,"totalBytes":100}'))
+      .toEqual({ event: "model_progress", model: "cohere-transcribe-2.0", action: "download", bytes: 50, totalBytes: 100 });
+    expect(parseModelDownloadProgress('{"event":"step_start","file":"a.wav","step":"convert"}')).toBeNull();
+  });
 });
 
 describe("parseSetupPlan", () => {
   const plan = {
     target: { kind: "backend", name: "whisper-cpp", displayName: "whisper.cpp", experimental: false },
-    ffmpeg: { ready: true, missing: [], options: [], manualCommands: [] },
+    ffmpeg: { ready: true, missing: [], note: "bundled", info: ["ffmpeg 6.1"], options: [], manualCommands: [] },
     tool: {
       ready: false, error: "not found", installHint: "brew install whisper-cpp",
-      note: "weights download automatically", options: [], manualCommands: ["brew install whisper-cpp"],
+      note: "weights download automatically", info: ["needs xcode cli tools"],
+      options: [], manualCommands: ["brew install whisper-cpp"],
     },
     ready: false,
   };
 
-  it("parses the plan shape", () => {
+  it("parses the plan shape and preserves note and info on tool and ffmpeg", () => {
     const parsed = parseSetupPlan(JSON.stringify(plan));
     expect(parsed?.target.name).toBe("whisper-cpp");
+    expect(parsed?.ffmpeg.note).toBe("bundled");
+    expect(parsed?.ffmpeg.info).toEqual(["ffmpeg 6.1"]);
     expect(parsed?.tool.note).toContain("weights download");
+    expect(parsed?.tool.info).toEqual(["needs xcode cli tools"]);
     expect(parsed?.ready).toBe(false);
   });
 

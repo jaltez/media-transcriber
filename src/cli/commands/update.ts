@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { packageVersion } from "../../version.js";
 import { ExitCode } from "../../types/index.js";
+import { exitWithJson } from "../shared.js";
 
 const PACKAGE_NAME = "media-transcriber";
 const REGISTRY_URL = `https://registry.npmjs.org/${PACKAGE_NAME}/latest`;
@@ -135,16 +136,15 @@ Examples:
       `  npx ${PACKAGE_NAME}@latest`,
     ];
 
-    const finish = (report: UpdateReport, code: number): never => {
+    const finish = async (report: UpdateReport, code: number): Promise<never> => {
       if (jsonMode) {
-        console.log(JSON.stringify({
+        await exitWithJson({
           current: report.current,
           latest: report.latest,
           status: report.status,
           context: report.context,
           ...(report.message ? { message: report.message } : {}),
-        }));
-        process.exit(code);
+        }, code);
       }
 
       const manual = (): void => printManualCommands();
@@ -186,7 +186,7 @@ Examples:
 
     const latest = await fetchLatestVersion();
     if (!latest) {
-      finish({
+      return await finish({
         current: packageVersion,
         latest: "",
         status: "error",
@@ -200,18 +200,18 @@ Examples:
 
     const comparison = compareSemver(latest!, packageVersion);
     if (comparison === 0) {
-      finish({ current: packageVersion, latest: latest!, status: "up-to-date", context }, ExitCode.SUCCESS);
+      return await finish({ current: packageVersion, latest: latest!, status: "up-to-date", context }, ExitCode.SUCCESS);
     }
     if (comparison < 0) {
-      finish({ current: packageVersion, latest: latest!, status: "newer", context }, ExitCode.SUCCESS);
+      return await finish({ current: packageVersion, latest: latest!, status: "newer", context }, ExitCode.SUCCESS);
     }
 
     if (opts.check) {
-      finish({ current: packageVersion, latest: latest!, status: "available", context }, ExitCode.SUCCESS);
+      return await finish({ current: packageVersion, latest: latest!, status: "available", context }, ExitCode.SUCCESS);
     }
 
     if (context === "npx") {
-      finish({
+      return await finish({
         current: packageVersion,
         latest: latest!,
         status: "manual",
@@ -225,7 +225,7 @@ Examples:
     }
 
     if (context === "git") {
-      finish({
+      return await finish({
         current: packageVersion,
         latest: latest!,
         status: "manual",
@@ -238,7 +238,7 @@ Examples:
     }
 
     if (context === "unknown") {
-      finish({
+      return await finish({
         current: packageVersion,
         latest: latest!,
         status: "manual",
@@ -250,7 +250,7 @@ Examples:
     // npm-global
     const interactive = process.stdin.isTTY === true;
     if (!opts.yes && !interactive) {
-      finish({
+      return await finish({
         current: packageVersion,
         latest: latest!,
         status: "manual",
@@ -267,7 +267,7 @@ Examples:
         default: true,
       });
       if (!proceed) {
-        finish({
+        return await finish({
           current: packageVersion,
           latest: latest!,
           status: "manual",
@@ -294,7 +294,7 @@ Examples:
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      finish({
+      return await finish({
         current: packageVersion,
         latest: latest!,
         status: "error",
@@ -303,5 +303,5 @@ Examples:
       }, ExitCode.GENERAL_ERROR);
     }
 
-    finish({ current: packageVersion, latest: latest!, status: "installed", context }, ExitCode.SUCCESS);
+    return await finish({ current: packageVersion, latest: latest!, status: "installed", context }, ExitCode.SUCCESS);
   });

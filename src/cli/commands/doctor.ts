@@ -7,6 +7,7 @@ import {
   listBackends,
 } from "../../backends/registry.js";
 import { configSchema, defaultConfig } from "../../config/schema.js";
+import { explainSettingsError, loadSettingsOrDefaults } from "../../config/settings.js";
 import { WHISPER_COMMAND_ENV } from "../../deps/whisper.js";
 import type { DependencyStatus } from "../../types/index.js";
 import { ExitCode } from "../../types/index.js";
@@ -19,7 +20,8 @@ import {
 import { setProbeCacheDisabled } from "../../deps/cache.js";
 import { MODEL_PATH_ENV, type ModelResolution } from "../../models/resolve.js";
 import { describeModelResolution } from "../model-status.js";
-
+import { recommendBackend } from "../setup-plan.js";
+import { exitWithJson, failCli } from "../shared.js";
 interface DoctorOptions {
   backend?: string;
   enhancer?: string;
@@ -30,6 +32,8 @@ interface DoctorOptions {
   json?: boolean;
   /** commander maps --no-cache to cache === false */
   cache?: boolean;
+  /** commander maps --no-remote to remote === false */
+  remote?: boolean;
 }
 
 interface DoctorReport {
@@ -50,6 +54,7 @@ interface DoctorReport {
   ready: boolean;
   errors: string[];
   nextSteps: string[];
+  recommended?: { backend: string; reason: string };
 }
 
 interface EnhancerReadiness {
@@ -92,6 +97,7 @@ export const doctorCommand = new Command("doctor")
   .option("--all", "Show all backend availability without making optional backends fatal")
   .option("--json", "Machine-readable JSON output for scripts and AI agents")
   .option("--no-cache", "Bypass the probe cache and re-run all dependency discovery")
+  .option("--no-remote", "Skip probing remote services such as UniSE unless explicitly selected via --enhancer")
   .action(async (opts: DoctorOptions) => {
     registerBuiltinBackends();
     registerBuiltinEnhancers();
@@ -100,33 +106,37 @@ export const doctorCommand = new Command("doctor")
       setProbeCacheDisabled();
     }
 
-    const selectedBackend = opts.backend ?? defaultConfig.backend;
-    const selected = getBackend(selectedBackend);
-    if (!selected) {
+    const jsonMode = opts.json === true;
+    const { settings, error: settingsError } = await loadSettingsOrDefaults();
+
+    let selectedBackend = opts.backend ?? settings.transcribe.backend;
+    let savedBackendError: string | undefined;
+    if (!getBackend(selectedBackend)) {
       const available = listBackends().join(", ");
-      const message = `Unknown backend '${selectedBackend}'. Available backends: ${available}`;
-      if (opts.json) {
-        console.log(JSON.stringify({ error: "config_error", message }, null, 2));
-      } else {
-        console.error(pc.red(message));
+      if (opts.backend !== undefined) {
+        return await failCli(
+          jsonMode,
+          "config_error",
+          `Unknown backend '${selectedBackend}'. Available backends: ${available}`,
+          ExitCode.CONFIG_ERROR,
+        );
       }
-      process.exit(ExitCode.CONFIG_ERROR);
+      savedBackendError = `Saved backend '${selectedBackend}' is unknown (available: ${available}); checking '${defaultConfig.backend}' instead.`;
+      selectedBackend = defaultConfig.backend;
     }
 
-    let selectedEnhancerName: string | undefined;
-    if (opts.enhancer) {
-      selectedEnhancerName = opts.enhancer.trim().toLowerCase();
-      if (!getEnhancer(selectedEnhancerName)) {
-        const message = `Unknown enhancer '${selectedEnhancerName}'. Available enhancers: ${listEnhancers().join(", ")}`;
-        if (opts.json) {
-          console.log(JSON.stringify({ error: "config_error", message }, null, 2));
-        } else {
-          console.error(pc.red(message));
-        }
-        process.exit(ExitCode.CONFIG_ERROR);
-      }
+    const explicitEnhancer = opts.enhancer !== undefined;
+    const selectedEnhancerName = explicitEnhancer
+      ? opts.enhancer!.trim().toLowerCase()
+      : (settings.transcribe.enhancer !== "none" ? settings.transcribe.enhancer : undefined);
+    if (explicitEnhancer && (!selectedEnhancerName || !getEnhancer(selectedEnhancerName))) {
+      return await failCli(
+        jsonMode,
+        "config_error",
+        `Unknown enhancer '${selectedEnhancerName}'. Available enhancers: ${listEnhancers().join(", ")}`,
+        ExitCode.CONFIG_ERROR,
+      );
     }
-
     // FFmpeg, backends, and enhancers are independent probes; run them all
     // concurrently so the slowest (a torch-importing CLI probe) bounds the
     // total instead of their sum.
@@ -166,19 +176,20 @@ export const doctorCommand = new Command("doctor")
       listEnhancers().map(async (name) => {
         const enhancer = getEnhancer(name)!;
         const enhancerSelected = enhancer.name === selectedEnhancerName;
-        // Remote enhancers are only probed when explicitly selected (or --all):
-        // a plain local diagnostics command must not phone home, and an
-        // offline machine should not see "unreachable" noise.
-        const probe = !enhancer.requiresUpload || enhancerSelected || opts.all === true;
-        const status = probe ? await enhancer.checkAvailability() : null;
+        // Remote enhancers are only probed when explicitly requested via --enhancer
+        // (or under --all unless --no-remote is set): plain doctor must never phone home.
         enhancer.init(configSchema.parse({}));
+        const probe = !enhancer.requiresUpload
+          || (enhancerSelected && explicitEnhancer)
+          || (opts.all === true && opts.remote !== false);
+        const status = probe ? await enhancer.checkAvailability() : null;
         return {
           name: enhancer.name,
           displayName: enhancer.displayName,
           selected: enhancerSelected,
           available: status?.available ?? false,
           version: status?.version,
-          error: status?.error ?? (probe ? undefined : "remote; unchecked (pass --enhancer unise to probe)"),
+          error: status?.error ?? (probe ? undefined : "remote service (not probed)"),
           installHint: status?.installHint,
           source: status?.source,
           command: status?.command,
@@ -196,28 +207,68 @@ export const doctorCommand = new Command("doctor")
 
     const selectedStatus = backends.find((backend) => backend.name === selectedBackend)!;
     const errors: string[] = [];
+    const nextSteps: string[] = [];
+
+    if (settingsError) {
+      errors.push(explainSettingsError(settingsError));
+      nextSteps.push("Fix settings with 'media-transcriber config set <key> <value>' or reset with 'media-transcriber config reset'.");
+    }
+    if (savedBackendError) {
+      errors.push(savedBackendError);
+      nextSteps.push("Run 'media-transcriber config set transcribe.backend <name>' to fix your default backend.");
+    }
+
+    const ffmpegMissing = !ffmpegStatus.ffmpeg.available || !ffmpegStatus.ffprobe.available;
     if (!ffmpegStatus.ffmpeg.available) errors.push("ffmpeg is missing");
     if (!ffmpegStatus.ffprobe.available) errors.push("ffprobe is missing");
     if (!selectedStatus.available) {
       errors.push(`${selectedStatus.displayName} is not available`);
     }
 
-    const nextSteps = errors.length > 0
-      ? [
-          `Run 'media-transcriber setup ${selectedBackend}' for guided setup.`,
-          `Run 'media-transcriber doctor --backend ${selectedBackend}' after setup to verify readiness.`,
-        ]
-      : [];
-
-    const selectedEnhancerStatus = selectedEnhancerName
-      ? enhancers.find((e) => e.name === selectedEnhancerName)!
-      : undefined;
-    const enhancerFailed = selectedEnhancerStatus !== undefined && !selectedEnhancerStatus.available;
-    if (enhancerFailed) {
-      errors.push(`Enhancer ${selectedEnhancerStatus.displayName} is not available`);
-      nextSteps.push(`Run 'media-transcriber setup ${selectedEnhancerStatus.name}' for guided enhancer setup.`);
+    for (const model of selectedStatus.models ?? []) {
+      if (model.status !== "error") continue;
+      errors.push(`Model '${model.model.id}': ${model.error ?? "cannot be resolved"}`);
+      nextSteps.push(`Run 'media-transcriber models scan' or 'media-transcriber models forget ${model.model.id}' to fix model resolution.`);
     }
 
+    const recommendation = await recommendBackend(
+      backends.map((b) => ({ name: b.name, available: b.available })),
+    );
+
+    if (ffmpegMissing && selectedStatus.available) {
+      nextSteps.push("Run 'media-transcriber setup ffmpeg' for guided FFmpeg setup.");
+    } else if (!selectedStatus.available && recommendation.backend !== selectedBackend) {
+      nextSteps.push(
+        `Run 'media-transcriber setup ${recommendation.backend} --set-default' (recommended: ${recommendation.reason}).`,
+      );
+      nextSteps.push(
+        `Or run 'media-transcriber setup ${selectedBackend}' to keep '${selectedBackend}'.`,
+      );
+    } else if (!selectedStatus.available) {
+      nextSteps.push(`Run 'media-transcriber setup ${selectedBackend}' for guided setup.`);
+      nextSteps.push(`Run 'media-transcriber doctor --backend ${selectedBackend}' after setup to verify readiness.`);
+    }
+
+    const selectedEnhancerStatus = selectedEnhancerName
+      ? enhancers.find((e) => e.name === selectedEnhancerName)
+      : undefined;
+    const enhancerSkippedRemote = selectedEnhancerStatus !== undefined
+      && selectedEnhancerStatus.requiresUpload
+      && !explicitEnhancer
+      && !(opts.all === true && opts.remote !== false);
+    const enhancerFailed = selectedEnhancerStatus !== undefined
+      && !selectedEnhancerStatus.available
+      && !enhancerSkippedRemote;
+    if (enhancerFailed) {
+      errors.push(`Enhancer ${selectedEnhancerStatus.displayName} is not available`);
+      if (selectedEnhancerStatus.name === "basic") {
+        nextSteps.push("Run 'media-transcriber setup ffmpeg' for guided FFmpeg setup.");
+      } else {
+        nextSteps.push(`Run 'media-transcriber setup ${selectedEnhancerStatus.name}' for guided enhancer setup.`);
+      }
+    }
+
+    const uniqueNextSteps = [...new Set(nextSteps)];
     const report: DoctorReport = {
       system: {
         node: nodeVersion,
@@ -232,14 +283,16 @@ export const doctorCommand = new Command("doctor")
       enhancers,
       ready: errors.length === 0,
       errors,
-      nextSteps,
+      nextSteps: uniqueNextSteps,
+      recommended: {
+        backend: recommendation.backend,
+        reason: recommendation.reason,
+      },
     };
 
-    if (opts.json) {
-      console.log(JSON.stringify(report, null, 2));
-      process.exit(report.ready ? ExitCode.SUCCESS : ExitCode.MISSING_DEPENDENCY);
+    if (jsonMode) {
+      return await exitWithJson(report, report.ready ? ExitCode.SUCCESS : ExitCode.MISSING_DEPENDENCY, true);
     }
-
     console.log(pc.bold("\nMedia Transcriber Doctor\n"));
 
     console.log(pc.cyan("System"));
@@ -271,6 +324,9 @@ export const doctorCommand = new Command("doctor")
         }
       }
       console.log(pc.gray(`      default model: ${backend.defaultModel}`));
+      if (backend.supportedModels.length > 0) {
+        console.log(pc.gray(`      models:        ${backend.supportedModels.join(", ")}`));
+      }
       for (const model of backend.models ?? []) {
         const text = describeModelResolution(model);
         console.log(pc.gray(`      ${model.model.id}: `) + (model.status === "error" ? pc.red(text) : pc.gray(text)));
@@ -308,7 +364,7 @@ export const doctorCommand = new Command("doctor")
     if (report.ready) {
       console.log(pc.green(`Ready to transcribe with '${selectedBackend}'.\n`));
     } else {
-      const target = enhancerFailed && selectedEnhancerStatus
+      const target = enhancerFailed && selectedEnhancerStatus && (explicitEnhancer || (selectedStatus.available && !ffmpegMissing))
         ? `enhancer '${selectedEnhancerStatus.displayName}'`
         : `'${selectedBackend}'`;
       console.log(pc.red(`Not ready for ${target}.`));
@@ -316,7 +372,7 @@ export const doctorCommand = new Command("doctor")
         console.log(pc.red(`  - ${error}`));
       }
       console.log("");
-      for (const step of nextSteps) {
+      for (const step of uniqueNextSteps) {
         console.log(pc.gray(step));
       }
       console.log("");

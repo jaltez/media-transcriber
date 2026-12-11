@@ -22,6 +22,8 @@ export async function convertToMp3(
   const outputFile = join(outputFolder, `${stem}.mp3`);
 
   await execa("ffmpeg", [
+    "-hide_banner",
+    "-loglevel", "error",
     "-i", inputFile,
     "-vn",
     "-codec:a", "libmp3lame",

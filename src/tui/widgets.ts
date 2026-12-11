@@ -10,6 +10,7 @@ import {
   type TextChunk,
 } from "@opentui/core";
 import { SYM, toneColor, type Palette, type Tone } from "./theme.js";
+export { fitBorderTitle } from "./pure/queue.js";
 
 /**
  * Stable row widgets: lists whose lines are pooled and rewritten in place
@@ -47,6 +48,7 @@ export interface RowSpec {
   activate?: (button: 0 | 2) => void;
   /** Draws this row like a cursor row with a different glyph (nav `▌`). */
   marker?: string;
+  markerTone?: Tone;
 }
 
 export interface UiCtx {
@@ -68,6 +70,7 @@ export interface ListViewOptions {
   empty?: () => { text: string; hint?: string; tone?: Tone } | null;
   hover?: boolean;
   prefix?: boolean;
+  focused?: () => boolean;
 }
 
 function seg(text: string, color: string | undefined, bold?: boolean, background?: string): TextChunk {
@@ -88,6 +91,7 @@ export class ListView {
   private lastPoolSize = -1;
   private emptyText: TextRenderable | null = null;
   private emptyHint: TextRenderable | null = null;
+  private inSetRows = false;
 
   constructor(private ctx: UiCtx, private opts: ListViewOptions) {
     opts.box.onMouseScroll = (event: MouseEvent) => {
@@ -99,6 +103,11 @@ export class ListView {
     if (opts.onFocusRequest && !opts.box.onMouseDown) {
       opts.box.onMouseDown = () => opts.onFocusRequest!();
     }
+    const prevSizeChange = opts.box.onSizeChange;
+    opts.box.onSizeChange = () => {
+      prevSizeChange?.();
+      this.layout();
+    };
   }
 
   get cursor(): number {
@@ -113,18 +122,63 @@ export class ListView {
     return this.windowStartValue;
   }
 
-  setRows(rows: RowSpec[]): void {
-    this.rows = rows;
-    if (this.cursorValue >= rows.length) {
-      this.setCursor(Math.max(0, rows.length - 1));
-      return;
+  private nearestSelectable(index: number): number {
+    const count = this.rows.length;
+    if (count === 0) return 0;
+    const clamped = Math.min(Math.max(0, index), count - 1);
+    if (!this.rows[clamped]?.skip) return clamped;
+    for (let i = clamped + 1; i < count; i += 1) {
+      if (!this.rows[i]?.skip) return i;
     }
-    this.layout();
+    for (let i = clamped - 1; i >= 0; i -= 1) {
+      if (!this.rows[i]?.skip) return i;
+    }
+    return clamped;
   }
 
-  setCursor(index: number): void {
+  setRows(rows: RowSpec[], desiredCursor?: number): number {
+    this.rows = rows;
+    const prevCursor = this.cursorValue;
+    let clamped = false;
+    if (rows.length === 0) {
+      clamped = this.cursorValue !== 0;
+      this.cursorValue = 0;
+      this.windowStartValue = 0;
+    } else if (desiredCursor !== undefined) {
+      this.cursorValue = this.nearestSelectable(desiredCursor);
+    } else if (this.cursorValue >= rows.length || this.rows[this.cursorValue]?.skip) {
+      const next = this.nearestSelectable(Math.min(this.cursorValue, rows.length - 1));
+      clamped = next !== prevCursor;
+      this.cursorValue = next;
+    }
+    const visible = this.poolSize();
+    if (visible <= 0 || rows.length === 0) {
+      this.windowStartValue = 0;
+    } else {
+      if (this.cursorValue < this.windowStartValue) this.windowStartValue = this.cursorValue;
+      if (this.cursorValue >= this.windowStartValue + visible) {
+        this.windowStartValue = this.cursorValue - visible + 1;
+      }
+      this.windowStartValue = Math.min(
+        Math.max(0, this.windowStartValue),
+        Math.max(0, rows.length - visible),
+      );
+    }
+    this.layout();
+    if (desiredCursor === undefined && clamped && !this.inSetRows) {
+      this.inSetRows = true;
+      try {
+        this.opts.onCursorChange?.(this.cursorValue);
+      } finally {
+        this.inSetRows = false;
+      }
+    }
+    return this.cursorValue;
+  }
+
+  setCursor(index: number): number {
     const count = this.rows.length;
-    const next = Math.min(Math.max(0, index), Math.max(0, count - 1));
+    const next = this.nearestSelectable(index);
     const changed = next !== this.cursorValue;
     this.cursorValue = next;
     const visible = this.poolSize();
@@ -142,6 +196,7 @@ export class ListView {
     }
     if (changed) this.opts.onCursorChange?.(this.cursorValue);
     this.layout();
+    return this.cursorValue;
   }
 
   private firstSelectable(): number {
@@ -199,6 +254,20 @@ export class ListView {
     this.layout();
   }
 
+  dispose(): void {
+    for (const old of this.lineDataIndex) this.ctx.unregister(this.lineId(old));
+    this.lineDataIndex = [];
+    while (this.lines.length > 0) {
+      const line = this.lines.pop()!;
+      line.onMouseDown = undefined;
+      line.onMouseOver = undefined;
+      line.onMouseOut = undefined;
+      if (line.parent === this.opts.box) this.opts.box.remove(line);
+    }
+    this.lastPoolSize = -1;
+    this.hover = null;
+    this.clearEmpty();
+  }
   rectOf(index: number): Rect | undefined {
     const i = index - this.windowStartValue;
     const line = this.lines[i];
@@ -230,7 +299,10 @@ export class ListView {
     if (size !== this.lastPoolSize) {
       while (this.lines.length > size) {
         const line = this.lines.pop()!;
-        this.opts.box.remove(line);
+        line.onMouseDown = undefined;
+        line.onMouseOver = undefined;
+        line.onMouseOut = undefined;
+        if (line.parent === this.opts.box) this.opts.box.remove(line);
       }
       while (this.lines.length < size) {
         this.createLine(this.lines.length);
@@ -239,6 +311,9 @@ export class ListView {
     }
 
     this.lineDataIndex = this.lines.map((_, i) => this.windowStartValue + i);
+    if (this.hover !== null && !this.lineDataIndex.includes(this.hover)) {
+      this.hover = null;
+    }
     if (size === 0) this.renderEmpty();
     else this.clearEmpty();
     this.lines.forEach((_, i) => this.drawLine(i));
@@ -259,11 +334,13 @@ export class ListView {
   }
 
   private onLineMouseDown(i: number, line: TextRenderable, event: MouseEvent): void {
+    if (i < 0 || i >= this.lineDataIndex.length) return;
     const dataIndex = this.lineDataIndex[i]!;
     const row = this.rows[dataIndex];
     if (!row || row.skip) return;
     if (event.button === 2) {
-      row.activate?.(2);
+      if (row.activate) row.activate(2);
+      else this.opts.onActivate?.(dataIndex, 2);
       return;
     }
     if (event.button !== 0) return;
@@ -273,13 +350,16 @@ export class ListView {
     const zone = row.zones?.find(z => localX >= z.x && localX < z.x + z.width);
     if (zone) {
       zone.activate(0);
+    } else if (this.opts.onActivate) {
+      this.opts.onActivate(dataIndex, 0);
     } else {
-      this.opts.onActivate?.(dataIndex, 0);
+      row.activate?.(0);
     }
   }
 
   private onLineHover(i: number, over: boolean): void {
     if (this.opts.hover === false) return;
+    if (i < 0 || i >= this.lines.length) return;
     const dataIndex = this.lineDataIndex[i]!;
     if (this.rows[dataIndex]?.skip) return;
     if (over) {
@@ -294,6 +374,7 @@ export class ListView {
   }
 
   private drawLine(i: number): void {
+    if (i < 0 || i >= this.lines.length) return;
     const line = this.lines[i]!;
     const dataIndex = this.lineDataIndex[i]!;
     const row = this.rows[dataIndex];
@@ -302,39 +383,70 @@ export class ListView {
       return;
     }
     const p = this.ctx.palette();
+    const isFocused = this.opts.focused ? this.opts.focused() : true;
     const isCursor = !row.skip && dataIndex === this.cursorValue;
-    const isHover = !row.skip && this.opts.hover !== false && this.hover === dataIndex && !isCursor;
-    const background = isCursor ? p.cursorBg : isHover ? p.hoverBg : undefined;
-    const width = Math.max(4, Math.floor(this.opts.box.width) - 2);
+    const isHover = !row.skip && this.opts.hover !== false && this.hover === dataIndex && !(isCursor && isFocused);
+    const background = isCursor && isFocused ? p.cursorBg : isHover ? p.hoverBg : undefined;
+    const measuredWidth = Math.floor(this.opts.box.width);
+    const hasMeasuredWidth = measuredWidth > 0;
+    const borderInset = this.opts.box.border ? 2 : 0;
+    const width = hasMeasuredWidth ? Math.max(4, measuredWidth - borderInset) : 0;
+    const rightText = row.right?.text ?? "";
+    const hasRight = rightText.length > 0;
+    const rightReserve = hasRight ? rightText.length + 1 : 0;
+    const maxLeft = hasMeasuredWidth ? Math.max(0, width - rightReserve) : Number.MAX_SAFE_INTEGER;
 
     const chunks: TextChunk[] = [];
     let leftWidth = 0;
     if (!row.skip && this.opts.prefix !== false) {
       const glyph = row.marker ?? (isCursor ? SYM.cursor : " ");
-      chunks.push(seg(glyph, p.accent, true, background));
+      const glyphTone: Tone = row.markerTone ?? (isFocused ? "accent" : "dim");
+      chunks.push(seg(glyph, p[glyphTone], isFocused, background));
       chunks.push(seg(" ", undefined, false, background));
       leftWidth += 2;
     }
 
-    row.cells.forEach((cell, cellIndex) => {
-      if (cellIndex > 0) {
+    for (let cellIndex = 0; cellIndex < row.cells.length; cellIndex += 1) {
+      const cell = row.cells[cellIndex]!;
+      const sepWidth = cellIndex > 0 ? 1 : 0;
+      const remaining = maxLeft - leftWidth - sepWidth;
+      if (remaining <= 0) break;
+      if (sepWidth > 0) {
         chunks.push(seg(" ", undefined, false, background));
         leftWidth += 1;
       }
-      chunks.push(seg(cell.text, cell.tone ? p[cell.tone] : undefined, cell.bold, background));
-      leftWidth += cell.text.length;
-    });
+      let text = cell.text;
+      if (text.length > remaining) {
+        text = remaining === 1
+          ? (text.trimStart().slice(0, 1) || text.slice(0, 1))
+          : text.slice(0, remaining - 1) + SYM.ellipsis;
+      }
+      chunks.push(seg(text, cell.tone ? p[cell.tone] : undefined, cell.bold, background));
+      leftWidth += text.length;
+    }
 
-    if (row.right) {
-      const right = row.right.text;
-      if (leftWidth + 1 < width) {
-        const pad = Math.max(1, width - leftWidth - right.length);
-        chunks.push(seg(" ".repeat(pad), undefined, false, background));
-        chunks.push(seg(right, p[row.right.tone ?? "dim"], false, background));
-        leftWidth += pad + right.length;
+    if (hasRight && row.right) {
+      const right = rightText;
+      if (!hasMeasuredWidth) {
+        chunks.push(seg(" ", undefined, false, background));
+        chunks.push(seg(right, p[row.right.tone ?? "dim"], row.right.bold, background));
+        leftWidth += 1 + right.length;
+      } else if (leftWidth + right.length <= width) {
+        const pad = Math.max(0, width - leftWidth - right.length);
+        if (pad > 0) {
+          chunks.push(seg(" ".repeat(pad), undefined, false, background));
+          leftWidth += pad;
+        }
+        chunks.push(seg(right, p[row.right.tone ?? "dim"], row.right.bold, background));
+        leftWidth += right.length;
+      } else if (width > leftWidth) {
+        const fit = width - leftWidth;
+        const text = fit === 1 ? right.slice(0, 1) : right.slice(0, fit - 1) + SYM.ellipsis;
+        chunks.push(seg(text, p[row.right.tone ?? "dim"], row.right.bold, background));
+        leftWidth += text.length;
       }
     }
-    if (leftWidth < width) {
+    if (hasMeasuredWidth && leftWidth < width) {
       chunks.push(seg(" ".repeat(width - leftWidth), undefined, false, background));
     }
 
@@ -363,11 +475,11 @@ export class ListView {
 
   private clearEmpty(): void {
     if (this.emptyText) {
-      this.opts.box.remove(this.emptyText);
+      if (this.emptyText.parent === this.opts.box) this.opts.box.remove(this.emptyText);
       this.emptyText = null;
     }
     if (this.emptyHint) {
-      this.opts.box.remove(this.emptyHint);
+      if (this.emptyHint.parent === this.opts.box) this.opts.box.remove(this.emptyHint);
       this.emptyHint = null;
     }
   }
@@ -422,14 +534,25 @@ export interface PaneOptions {
   onMouseDown?: () => void;
 }
 
+function safeEvalTitle(fn?: () => string): string | undefined {
+  if (!fn) return undefined;
+  try {
+    return fn();
+  } catch {
+    return undefined;
+  }
+}
+
 export function makePane(ctx: UiCtx, opts: PaneOptions & Omit<BoxOptions, "title" | "bottomTitle">): BoxRenderable {
   const p = ctx.palette();
   const { id, title, bottomTitle, onMouseDown, ...box } = opts;
   void id;
-  void title;
-  void bottomTitle;
+  const initialTitle = safeEvalTitle(title);
+  const initialBottomTitle = safeEvalTitle(bottomTitle);
   const pane = new BoxRenderable(ctx.renderer, {
     ...box,
+    ...(initialTitle !== undefined ? { title: initialTitle } : {}),
+    ...(initialBottomTitle !== undefined ? { bottomTitle: initialBottomTitle } : {}),
     borderStyle: "single",
     borderColor: toneColor(p, "border"),
     titleColor: toneColor(p, "dim"),
@@ -441,4 +564,19 @@ export function makePane(ctx: UiCtx, opts: PaneOptions & Omit<BoxOptions, "title
 export function setPaneFocus(box: BoxRenderable, focused: boolean, p: Palette): void {
   box.borderColor = toneColor(p, focused ? "accent" : "border");
   box.titleColor = toneColor(p, focused ? "accent" : "dim");
+}
+
+export function navCommands(view: ListView, afterMove?: (cursor: number) => void): Record<string, () => void> {
+  const run = (fn: () => void): (() => void) => () => {
+    fn();
+    afterMove?.(view.cursor);
+  };
+  return {
+    "list.up": run(() => view.moveBy(-1)),
+    "list.down": run(() => view.moveBy(1)),
+    "list.pageUp": run(() => view.page(-1)),
+    "list.pageDown": run(() => view.page(1)),
+    "list.home": run(() => view.home()),
+    "list.end": run(() => view.end()),
+  };
 }

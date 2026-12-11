@@ -4,19 +4,61 @@ import {
   InputRenderableEvents,
   TextRenderable,
   StyledText,
+  type MouseEvent,
   type TextChunk,
 } from "@opentui/core";
 import { existsSync, statSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { basename, dirname, extname, resolve } from "node:path";
 import { getBackend, listBackends, registerBuiltinBackends } from "../../backends/registry.js";
 import { describeModelResolution } from "../../cli/model-status.js";
-import { formatElapsed, meter, parseRunOutcome, parseProgressLine, describeProgressEvent, stepLine, settingsFromForms, buildTranscribeArgs, buildEnhanceArgs, type DfnAtten } from "../pure/args.js";
+import { TRANSCRIBE_ENHANCERS } from "../../config/settings.js";
+import { catalogModel } from "../../models/catalog.js";
+import {
+  buildEnhanceArgs,
+  buildTranscribeArgs,
+  describeProgressEvent,
+  formatElapsed,
+  meter,
+  parseProgressLine,
+  parseRunOutcome,
+  progressFraction,
+  settingsFromForms,
+  stepLine,
+  truncateEnd,
+  type DfnAtten,
+} from "../pure/args.js";
 import { fuzzyFilter } from "../pure/fuzzy.js";
-import { displayPath, displayName, formatBytes, isSupportedMediaPath, pendingTargets, resetForRerun, scanMediaFiles, unstagePath, type QueueItem } from "../pure/queue.js";
+import { expandHome } from "../pure/paste-paths.js";
+import {
+  compactPath,
+  displayName,
+  formatBytes,
+  isSupportedMediaPath,
+  pendingTargets,
+  resetForRerun,
+  scanMediaFiles,
+  unstagePath,
+  type QueueItem,
+} from "../pure/queue.js";
+import type { BackendReadiness, EnhancerReadiness } from "../pure/reports.js";
+import type { PickerOption, ViewerTab } from "../overlays.js";
 import { SYM, glyphFor, toneColor, type Tone } from "../theme.js";
-import { ListView, makeButton, makePane, type Cell, type RowSpec } from "../widgets.js";
+import { fitBorderTitle, ListView, makeButton, makePane, navCommands, type Cell, type RowSpec } from "../widgets.js";
 import type { Screen, ScreenHost } from "../app.js";
 
+const BACKEND_PREFERENCE = [
+  "transcribe-cpp",
+  "whisper-cpp",
+  "faster-whisper",
+  "whisper-local",
+  "parakeet",
+  "granite",
+  "voxtral",
+  "whisper-api",
+] as const;
+
+const ENHANCER_PREFERENCE = ["basic", "deepfilternet", "unise"] as const;
 const DFN_ATTEN_VALUES = ["off", "6", "12", "20"] as const;
 
 /**
@@ -34,10 +76,36 @@ interface OptionRow {
   visible(): boolean;
   /** Current display value (placeholder text when unset). */
   display(): string;
-  /** Current raw value handed to the picker/input ("off" for unset). */
+  /** Current raw value handed to the picker/input. */
   raw(): string;
   apply(value: string): void;
   cycle(direction: 1 | -1): void;
+}
+
+interface FileRow {
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number;
+  stagedItem?: QueueItem;
+}
+
+interface CachedFileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number;
+}
+
+function firstMeaningfulStderrLine(stderr?: string): string | undefined {
+  if (!stderr) return undefined;
+  for (const raw of stderr.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
+    if (parseProgressLine(trimmed) !== null) continue;
+    return trimmed;
+  }
+  return undefined;
 }
 
 export function createWorkbench(host: ScreenHost): Screen[] {
@@ -51,23 +119,58 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   const isTranscribe = mode === "transcribe";
   const p = () => ctx.palette();
 
+  // --- Pane width estimates (before Yoga first layout) -------------------------
+  function estimatedPaneWidths(): { filesW: number; queueW: number; optionsW: number } {
+    const railW = renderer.width < 96 ? 14 : 16;
+    const optionsW = renderer.width >= 130 ? 48 : renderer.width < 96 ? 34 : 42;
+    const leftW = Math.max(22, renderer.width - railW - optionsW);
+    if (renderer.width >= 150) {
+      const filesW = Math.floor(leftW * 0.6);
+      const queueW = leftW - filesW;
+      return { filesW, queueW, optionsW };
+    }
+    return { filesW: leftW, queueW: leftW, optionsW };
+  }
+
+  function filesPaneWidth(): number {
+    const measured = Math.floor(filesPane.width);
+    return measured >= 10 ? measured : estimatedPaneWidths().filesW;
+  }
+
+  function queuePaneWidth(): number {
+    const measured = Math.floor(queuePane.width);
+    return measured >= 10 ? measured : estimatedPaneWidths().queueW;
+  }
+
+  function optionsPaneWidth(): number {
+    const measured = Math.floor(optionsPane.width);
+    return measured >= 10 ? measured : estimatedPaneWidths().optionsW;
+  }
+
+  function optionsPaneInnerWidth(): number {
+    return Math.max(28, optionsPaneWidth() - 2);
+  }
+
+  function optionsVisibleCount(): number {
+    return Math.min(12, Math.max(4, renderer.height - 13 - (isSelectedUnavailable() ? 1 : 0)));
+  }
+
   // --- Structure ---------------------------------------------------------------
+  const initialWidths = estimatedPaneWidths();
   const root = new BoxRenderable(renderer, { flexDirection: "row", flexGrow: 1 });
-  const filesColumn = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 3, minWidth: 28 });
+  const filesColumn = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 3, minWidth: 22 });
   const filesPane = makePane(ctx, {
     id: "files",
-    title: () => (state.filterMode && state.filter ? "Search results" : `Files  ${folderTail()}`),
-    bottomTitle: () => filesBottomTitle(),
+    title: () => fitBorderTitle("Files", initialWidths.filesW),
     onMouseDown: () => host.focus("files"),
     flexDirection: "column",
     flexGrow: 3,
     flexShrink: 1,
-    minWidth: 28,
+    minWidth: 22,
   });
   const queuePane = makePane(ctx, {
     id: "queue",
-    title: () => "Queue",
-    bottomTitle: () => queueBottomTitle(),
+    title: () => fitBorderTitle("Queue", initialWidths.queueW),
     onMouseDown: () => host.focus("queue"),
     flexDirection: "column",
     flexGrow: 2,
@@ -76,10 +179,10 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   });
   const optionsPane = makePane(ctx, {
     id: "options",
-    title: () => (isTranscribe ? "Transcribe options" : "Enhance options"),
+    title: () => fitBorderTitle(isTranscribe ? "Transcribe options" : "Enhance options", initialWidths.optionsW),
     onMouseDown: () => host.focus("options"),
     flexDirection: "column",
-    width: 42,
+    width: initialWidths.optionsW,
     flexShrink: 0,
   });
 
@@ -90,6 +193,12 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     width: "100%",
     overflow: "hidden",
   });
+  filesInput.onMouseDown = () => {
+    host.focus("files");
+    state.filterMode = true;
+    filesInput.focus();
+    void host.refreshFilterScan();
+  };
   filesInputHost.add(filesInput);
   const filesListHost = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
   const queueListHost = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
@@ -100,48 +209,103 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
 
   const optionsListHost = new BoxRenderable(renderer, { flexDirection: "column" });
   const readinessLine = new TextRenderable(renderer, { content: "", overflow: "hidden", wrapMode: "none" });
+  readinessLine.onMouseDown = () => {
+    if (isSelectedUnavailable()) {
+      host.openSetupFor(unavailableSetupTarget());
+    }
+  };
+  readinessLine.onMouseOver = () => {
+    if (isSelectedUnavailable()) renderer.setMousePointer("pointer");
+  };
+  readinessLine.onMouseOut = () => {
+    renderer.setMousePointer("default");
+  };
+
+  let actionSwitchEndX = 0;
+  const readinessActionLine = new TextRenderable(renderer, {
+    content: "",
+    overflow: "hidden",
+    wrapMode: "none",
+    visible: false,
+  });
+  readinessActionLine.onMouseDown = (event: MouseEvent) => {
+    if (!isSelectedUnavailable()) return;
+    const localX = event.x - readinessActionLine.screenX;
+    if (actionSwitchEndX > 0 && localX < actionSwitchEndX) {
+      switchToReadyEngine();
+    } else {
+      host.openSetupFor(unavailableSetupTarget());
+    }
+  };
+  readinessActionLine.onMouseOver = () => {
+    if (isSelectedUnavailable()) renderer.setMousePointer("pointer");
+  };
+  readinessActionLine.onMouseOut = () => {
+    renderer.setMousePointer("default");
+  };
+
   const modelLine = new TextRenderable(renderer, { content: "", overflow: "hidden", wrapMode: "none" });
   const startButton = makeButton(ctx, {
     id: "button:start",
-    label: () => (state.run.active ? `${SYM.stop}  Stop` : isTranscribe ? `${SYM.running}  Start transcription` : `${SYM.running}  Start enhancement`),
+    label: () => {
+      if (state.job !== null) {
+        return `${SYM.stop}  Stop${state.run.active && state.run.mode !== mode ? ` (${state.run.mode})` : ""}`;
+      }
+      return isTranscribe ? `${SYM.running}  Start transcription` : `${SYM.running}  Start enhancement`;
+    },
     look: () => {
-      if (state.run.active && state.run.mode === mode) return "danger";
+      if (state.job !== null) return "danger";
       return canStart() ? "primary" : "plain";
     },
     onPress: () => {
-      if (state.run.active && state.run.mode === mode) stopRun();
-      else void startRun(false);
+      if (state.job !== null) {
+        if (state.run.active && state.run.mode === mode) stopRun();
+        else host.cancelJob();
+      } else {
+        void startRun(false);
+      }
     },
   });
   const infoLine = new TextRenderable(renderer, { content: "", overflow: "hidden", wrapMode: "none" });
   const meterLine = new TextRenderable(renderer, { content: "", overflow: "hidden", wrapMode: "none" });
   const stepLineText = new TextRenderable(renderer, { content: "", overflow: "hidden", wrapMode: "none" });
-  const logPane = makePane(ctx, {
-    id: "log",
-    title: () => "Log",
-    flexDirection: "column",
-    flexGrow: 1,
+  const logContainer = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
+  const logHeader = new TextRenderable(renderer, {
+    content: "─ Log ──────────────────────────",
+    fg: toneColor(p(), "dim"),
+    height: 1,
+    overflow: "hidden",
+    wrapMode: "none",
   });
   const logHost = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
-  logPane.add(logHost);
+  const logLines: TextRenderable[] = [];
+  logContainer.add(logHeader);
+  logContainer.add(logHost);
 
   optionsPane.add(optionsListHost);
   optionsPane.add(readinessLine);
+  optionsPane.add(readinessActionLine);
   optionsPane.add(modelLine);
   optionsPane.add(startButton);
   optionsPane.add(infoLine);
   optionsPane.add(meterLine);
   optionsPane.add(stepLineText);
-  optionsPane.add(logPane);
+  optionsPane.add(logContainer);
 
   let layoutMode: "row" | "column" | null = null;
   function relayout(): void {
+    optionsPane.width = estimatedPaneWidths().optionsW;
     const wide = renderer.width >= 150;
     const wanted: "row" | "column" = wide ? "row" : "column";
-    if (layoutMode === wanted) return;
+    if (layoutMode === wanted) {
+      if (wanted === "column") {
+        filesPane.height = Math.max(4, Math.floor((renderer.height - 2) * 0.6));
+      }
+      return;
+    }
     layoutMode = wanted;
-    filesColumn.remove(filesPane);
-    filesColumn.remove(queuePane);
+    if (filesPane.parent === filesColumn) filesColumn.remove(filesPane);
+    if (queuePane.parent === filesColumn) filesColumn.remove(queuePane);
     if (wide) {
       filesColumn.flexDirection = "row";
       filesPane.height = "100%";
@@ -168,6 +332,10 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       state.filesCursor = index;
       renderScreen();
     },
+    empty: () =>
+      state.filter.length > 0
+        ? { text: "No matching files", hint: "Press esc to clear search" }
+        : { text: "No media files here", hint: "Press t for all files or d to jump" },
   });
   const queueView = new ListView(ctx, {
     id: "queue",
@@ -179,11 +347,12 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       state.queueCursor = index;
       renderScreen();
     },
+    empty: () => ({ text: "Queue is empty", hint: "Press space on a file to add it" }),
   });
   const optionsView = new ListView(ctx, {
     id: "options",
     box: optionsListHost,
-    visible: () => Math.min(12, Math.max(4, renderer.height - 13)),
+    visible: () => optionsVisibleCount(),
     onActivate: (index, button) => activateOptionRow(index, button),
     onFocusRequest: () => host.focus("options"),
     onCursorChange: (index) => {
@@ -193,55 +362,71 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   });
 
   function folderTail(): string {
-    const inner = Math.max(8, Math.floor(filesPane.width) - 10);
-    return displayPath(state.cwd, Math.max(6, inner - 2));
+    const maxTail = Math.max(6, filesPaneWidth() - 11);
+    return compactPath(state.cwd, maxTail);
   }
 
   function filesBottomTitle(): string {
-    const staged = state.items.length;
-    return `${state.filesCursor + 1}/${fileRows().length} · ${staged} added`;
+    const total = fileRows().length;
+    const current = total === 0 ? 0 : Math.min(state.filesCursor, total - 1) + 1;
+    return fitBorderTitle(`${current}/${total} · ${state.items.length} added`, filesPaneWidth());
   }
 
   function queueBottomTitle(): string {
     const item = state.items[Math.min(state.queueCursor, Math.max(0, state.items.length - 1))];
-    if (item?.status === "failed" && item.error) return `${SYM.failed} ${item.error}`;
+    if (item?.status === "failed" && item.error) {
+      return fitBorderTitle(`${SYM.failed} ${item.error}`, queuePaneWidth());
+    }
     const total = state.items.reduce((sum, candidate) => sum + candidate.sizeBytes, 0);
-    return `${state.items.length} files · ${total > 0 ? formatBytes(total) : "0 B"}`;
+    return fitBorderTitle(`${state.items.length} files · ${total > 0 ? formatBytes(total) : "0 B"}`, queuePaneWidth());
   }
 
-  interface FileRow {
-    name: string;
-    path: string;
-    isDir: boolean;
-    sizeBytes: number;
-    stagedItem?: QueueItem;
+  let filterCacheKey: { cwd: string; filter: string; scan: string[] | null } | null = null;
+  let filterCacheEntries: CachedFileEntry[] = [];
+
+  function filteredEntries(): CachedFileEntry[] {
+    if (
+      filterCacheKey
+      && filterCacheKey.cwd === state.cwd
+      && filterCacheKey.filter === state.filter
+      && filterCacheKey.scan === state.filterScan
+    ) {
+      return filterCacheEntries;
+    }
+    const scanned = state.filterScan ?? [];
+    filterCacheKey = { cwd: state.cwd, filter: state.filter, scan: state.filterScan };
+    filterCacheEntries = fuzzyFilter(state.filter, scanned, candidate => candidate)
+      .slice(0, 200)
+      .map(match => {
+        try {
+          const st = statSync(match.item);
+          return {
+            name: match.item,
+            path: match.item,
+            isDir: st.isDirectory(),
+            sizeBytes: st.size,
+          };
+        } catch {
+          return { name: match.item, path: match.item, isDir: false, sizeBytes: 0 };
+        }
+      });
+    return filterCacheEntries;
   }
 
   function fileRows(): FileRow[] {
-    if (state.filterMode && state.filter.length > 0) {
-      const scanned = state.filterScan ?? [];
-      return fuzzyFilter(state.filter, scanned, candidate => candidate)
-        .slice(0, 200)
-        .map(match => {
-          try {
-            return {
-              name: match.item,
-              path: match.item,
-              isDir: statSync(match.item).isDirectory(),
-              sizeBytes: fileSizeOf(match.item),
-              stagedItem: state.items.find(item => item.path === match.item),
-            };
-          } catch {
-            return { name: match.item, path: match.item, isDir: false, sizeBytes: 0, stagedItem: undefined };
-          }
-        });
+    const stagedByPath = new Map(state.items.map(item => [item.path, item]));
+    if (state.filter.length > 0) {
+      return filteredEntries().map(entry => ({
+        ...entry,
+        stagedItem: stagedByPath.get(entry.path),
+      }));
     }
     return state.dirEntries.map(entry => ({
       name: entry.name,
       path: entry.path,
       isDir: entry.isDir,
       sizeBytes: entry.sizeBytes,
-      stagedItem: state.items.find(item => item.path === entry.path),
+      stagedItem: stagedByPath.get(entry.path),
     }));
   }
 
@@ -258,14 +443,18 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   }
 
   function fileRowSpecs(): RowSpec[] {
-    const inner = Math.max(10, Math.floor(filesPane.width) - 2);
+    const inner = Math.max(10, filesPaneWidth() - 2);
     const nameWidth = Math.max(6, inner - 14);
+    const filtering = state.filter.length > 0;
     return fileRows().map(row => {
-      const name = state.filterMode ? displayPath(row.name, nameWidth) : displayName(row.name, nameWidth);
+      const name = filtering ? compactPath(row.name, nameWidth) : displayName(row.name, nameWidth);
       return {
         cells: [
           fileMarker(row),
-          { text: row.isDir ? `${name}/` : name, tone: row.isDir ? "accent" : row.stagedItem ? "fg" : isSupportedMediaPath(row.path) ? "fg" : "dim" },
+          {
+            text: row.isDir ? `${name}/` : name,
+            tone: row.isDir ? "accent" : row.stagedItem ? "fg" : isSupportedMediaPath(row.path) ? "fg" : "dim",
+          },
         ],
         right: row.isDir ? undefined : { text: formatBytes(row.sizeBytes).padStart(9) },
         activate: (button: 0 | 2) => activateFileRow(row, button),
@@ -274,17 +463,27 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   }
 
   function queueRowSpecs(): RowSpec[] {
-    const inner = Math.max(10, Math.floor(queuePane.width) - 2);
-    const pathWidth = Math.max(8, inner - 26);
+    const inner = Math.max(10, queuePaneWidth() - 2);
+    const basenameCounts = new Map<string, number>();
+    for (const item of state.items) {
+      const base = basename(item.path);
+      basenameCounts.set(base, (basenameCounts.get(base) ?? 0) + 1);
+    }
     return state.items.map(item => {
       const glyph = glyphFor(item.status);
+      const base = basename(item.path);
+      const duplicate = (basenameCounts.get(base) ?? 0) > 1;
+      const rawLabel = duplicate ? `${basename(dirname(item.path))}/${base}` : base;
+      const rightText = [outputsLabel(item), formatBytes(item.sizeBytes)].filter(Boolean).join(" ");
+      const rightReserve = rightText.length > 0 ? rightText.length + 1 : 0;
+      const nameWidth = Math.max(8, inner - 4 - rightReserve);
+      const label = duplicate ? compactPath(rawLabel, nameWidth) : truncateEnd(rawLabel, nameWidth);
       return {
         cells: [
           { text: glyph.glyph, tone: glyph.tone },
-          { text: displayPath(item.path, pathWidth), tone: "fg" },
-          { text: formatBytes(item.sizeBytes).padStart(8), tone: "dim" },
-          { text: outputsLabel(item), tone: "dim" },
+          { text: label, tone: "fg" },
         ],
+        ...(rightText ? { right: { text: rightText, tone: "dim" as const } } : {}),
         activate: (button: 0 | 2) => activateQueueRow(item, button),
       };
     });
@@ -292,13 +491,9 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
 
   function outputsLabel(item: QueueItem): string {
     const outputs = item.outputs ?? (item.output ? [item.output] : []);
-    if (outputs.some(path => path.endsWith(".wav"))) return "wav";
-    const hasTxt = outputs.some(path => path.endsWith(".txt"));
-    const hasSrt = outputs.some(path => path.endsWith(".srt"));
-    if (hasTxt && hasSrt) return "txt srt";
-    if (hasTxt) return "txt";
-    if (hasSrt) return "srt";
-    return "";
+    return (["txt", "srt", "wav"] as const)
+      .filter(ext => outputs.some(path => path.toLowerCase().endsWith(`.${ext}`)))
+      .join(" ");
   }
 
   // --- Option rows -----------------------------------------------------------------
@@ -310,7 +505,7 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
 
   function writeForms(): void {
     host.updateSettings(draft => {
-      const next = settingsFromForms(draft, state.transcribe, state.enhance);
+      const next = settingsFromForms(draft, state.transcribe, state.enhance, mode);
       draft.transcribe = next.transcribe;
       draft.enhance = next.enhance;
       draft.enhanceOptions = next.enhanceOptions;
@@ -322,143 +517,158 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     return values[(index + 1) % values.length] ?? values[0]!;
   }
 
-  const transcribeRows: OptionRow[] = [
-    {
-      label: "Engine",
+  function cycleReverse(values: readonly string[], current: string): string {
+    const index = values.indexOf(current);
+    return values[(index - 1 + values.length) % values.length] ?? values[0]!;
+  }
+
+  function cycleRow(opts: {
+    label: string;
+    values: () => readonly string[];
+    visible?: () => boolean;
+    display?: () => string;
+    raw: () => string;
+    apply: (value: string) => void;
+  }): OptionRow {
+    return {
+      label: opts.label,
       kind: "cycle",
+      values: opts.values,
+      visible: opts.visible ?? (() => true),
+      display: opts.display ?? opts.raw,
+      raw: opts.raw,
+      apply: opts.apply,
+      cycle: (direction) => {
+        const vals = opts.values();
+        const next = direction === 1 ? cycleOf(vals, opts.raw()) : cycleReverse(vals, opts.raw());
+        opts.apply(next);
+      },
+    };
+  }
+
+  function textRow(opts: {
+    label: string;
+    placeholder: string;
+    visible?: () => boolean;
+    raw: () => string;
+    apply: (value: string) => void;
+  }): OptionRow {
+    return {
+      label: opts.label,
+      kind: "text",
+      placeholder: opts.placeholder,
+      visible: opts.visible ?? (() => true),
+      display: () => (opts.raw() === "" ? opts.placeholder : opts.raw()),
+      raw: opts.raw,
+      apply: opts.apply,
+      cycle: () => undefined,
+    };
+  }
+
+  function toggleRow(label: string, visible: () => boolean, get: () => boolean, set: (value: boolean) => void): OptionRow {
+    return {
+      label,
+      kind: "toggle",
+      visible,
+      display: () => (get() ? `${SYM.on} on` : `${SYM.off} off`),
+      raw: () => (get() ? "on" : "off"),
+      apply: (value) => set(value === "on" || value === "true"),
+      cycle: () => set(!get()),
+    };
+  }
+
+  const transcribeRows: OptionRow[] = [
+    cycleRow({
+      label: "Engine",
       values: () => listBackends(),
-      visible: () => true,
-      display: () => state.transcribe.backend,
       raw: () => state.transcribe.backend,
       apply: (value) => {
         state.transcribe.backend = value;
         const supported = getBackend(value)?.supportedModels() ?? [];
         if (!supported.includes(state.transcribe.model)) state.transcribe.model = "";
         writeForms();
+        host.refreshChrome();
       },
-      cycle: (direction) => {
-        const next = direction === 1 ? cycleOf(listBackends(), state.transcribe.backend) : cycleReverse(listBackends(), state.transcribe.backend);
-        transcribeRows[0]!.apply(next);
-      },
-    },
-    {
+    }),
+    cycleRow({
       label: "Model",
-      kind: "cycle",
       values: () => ["", ...(getBackend(state.transcribe.backend)?.supportedModels() ?? [])],
-      visible: () => true,
-      display: () => state.transcribe.model === "" ? "(engine default)" : state.transcribe.model,
+      display: () => (state.transcribe.model === "" ? "(engine default)" : state.transcribe.model),
       raw: () => state.transcribe.model,
       apply: (value) => {
         state.transcribe.model = value;
         writeForms();
       },
-      cycle: (direction) => {
-        const values = ["", ...(getBackend(state.transcribe.backend)?.supportedModels() ?? [])];
-        transcribeRows[1]!.apply(direction === 1 ? cycleOf(values, state.transcribe.model) : cycleReverse(values, state.transcribe.model));
-      },
-    },
-    {
+    }),
+    textRow({
       label: "Language",
-      kind: "text",
       placeholder: "auto",
       visible: () => state.transcribe.backend === "transcribe-cpp",
-      display: () => state.transcribe.language === "" ? "auto" : state.transcribe.language,
       raw: () => state.transcribe.language,
       apply: (value) => {
         state.transcribe.language = value.toLowerCase();
         writeForms();
       },
-      cycle: () => undefined,
-    },
-    {
+    }),
+    cycleRow({
       label: "Style",
-      kind: "cycle",
       values: () => ["clean", "verbatim"],
       visible: () => state.transcribe.backend === "transcribe-cpp" && state.transcribe.model.startsWith("cohere"),
-      display: () => state.transcribe.style,
       raw: () => state.transcribe.style,
       apply: (value) => {
         state.transcribe.style = value as "clean" | "verbatim";
         writeForms();
       },
-      cycle: (direction) => {
-        transcribeRows[3]!.apply(direction === 1 ? cycleOf(["clean", "verbatim"], state.transcribe.style) : cycleReverse(["clean", "verbatim"], state.transcribe.style));
-      },
-    },
-    {
+    }),
+    textRow({
       label: "Output",
-      kind: "text",
       placeholder: "(next to each file)",
-      visible: () => true,
-      display: () => state.transcribe.outputDir === "" ? "(next to each file)" : state.transcribe.outputDir,
       raw: () => state.transcribe.outputDir,
       apply: (value) => {
         state.transcribe.outputDir = value;
         writeForms();
       },
-      cycle: () => undefined,
-    },
-    {
+    }),
+    cycleRow({
       label: "Formats",
-      kind: "cycle",
       values: () => ["txt,srt", "txt", "srt"],
-      visible: () => true,
-      display: () => state.transcribe.formats,
       raw: () => state.transcribe.formats,
       apply: (value) => {
         state.transcribe.formats = value;
         writeForms();
       },
-      cycle: (direction) => {
-        transcribeRows[5]!.apply(direction === 1 ? cycleOf(["txt,srt", "txt", "srt"], state.transcribe.formats) : cycleReverse(["txt,srt", "txt", "srt"], state.transcribe.formats));
-      },
-    },
-    {
+    }),
+    cycleRow({
       label: "Device",
-      kind: "cycle",
       values: () => ["auto", "cuda", "cpu"],
-      visible: () => true,
-      display: () => state.transcribe.device,
       raw: () => state.transcribe.device,
       apply: (value) => {
         state.transcribe.device = value as typeof state.transcribe.device;
         writeForms();
       },
-      cycle: (direction) => {
-        transcribeRows[6]!.apply(direction === 1 ? cycleOf(["auto", "cuda", "cpu"], state.transcribe.device) : cycleReverse(["auto", "cuda", "cpu"], state.transcribe.device));
-      },
-    },
-    {
+    }),
+    cycleRow({
       label: "Enhance",
-      kind: "cycle",
-      values: () => ["off", "basic", "deepfilternet", "unise"],
-      visible: () => true,
-      display: () => state.transcribe.enhancer,
+      values: () => TRANSCRIBE_ENHANCERS,
+      display: () => (state.transcribe.enhancer === "none" ? "off" : state.transcribe.enhancer),
       raw: () => state.transcribe.enhancer,
       apply: (value) => {
         state.transcribe.enhancer = value as typeof state.transcribe.enhancer;
         warnIfRemoteWithoutConsent(value === "unise", state.transcribe.allowUpload);
         writeForms();
+        host.refreshChrome();
       },
-      cycle: (direction) => {
-        transcribeRows[7]!.apply(direction === 1 ? cycleOf(["off", "basic", "deepfilternet", "unise"], state.transcribe.enhancer) : cycleReverse(["off", "basic", "deepfilternet", "unise"], state.transcribe.enhancer));
-      },
-    },
-    {
+    }),
+    cycleRow({
       label: "Profile",
-      kind: "cycle",
       values: () => ["asr", "master"],
       visible: () => state.transcribe.enhancer !== "none",
-      display: () => state.transcribe.enhanceProfile,
       raw: () => state.transcribe.enhanceProfile,
       apply: (value) => {
         state.transcribe.enhanceProfile = value as "asr" | "master";
         writeForms();
       },
-      cycle: (direction) => {
-        transcribeRows[8]!.apply(direction === 1 ? cycleOf(["asr", "master"], state.transcribe.enhanceProfile) : cycleReverse(["asr", "master"], state.transcribe.enhanceProfile));
-      },
-    },
+    }),
     toggleRow("Declick", () => state.transcribe.enhancer !== "none", () => state.transcribe.declick, (value) => {
       state.transcribe.declick = value;
       writeForms();
@@ -471,21 +681,16 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       state.transcribe.howlNotch = value;
       writeForms();
     }),
-    {
+    cycleRow({
       label: "DFN atten",
-      kind: "cycle",
       values: () => DFN_ATTEN_VALUES,
       visible: () => state.transcribe.enhancer === "deepfilternet",
-      display: () => state.transcribe.dfnAtten === "off" ? "off" : state.transcribe.dfnAtten,
       raw: () => state.transcribe.dfnAtten,
       apply: (value) => {
         state.transcribe.dfnAtten = value as DfnAtten;
         writeForms();
       },
-      cycle: (direction) => {
-        transcribeRows[12]!.apply(direction === 1 ? cycleOf(DFN_ATTEN_VALUES, state.transcribe.dfnAtten) : cycleReverse(DFN_ATTEN_VALUES, state.transcribe.dfnAtten));
-      },
-    },
+    }),
     toggleRow("Allow upload", () => state.transcribe.enhancer === "unise", () => state.transcribe.allowUpload, (value) => {
       state.transcribe.allowUpload = value;
       writeForms();
@@ -493,23 +698,18 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   ];
 
   const enhanceRows: OptionRow[] = [
-    {
+    cycleRow({
       label: "Engine",
-      kind: "cycle",
       values: () => ["basic", "deepfilternet", "unise"],
-      visible: () => true,
-      display: () => state.enhance.enhancer,
       raw: () => state.enhance.enhancer,
       apply: (value) => {
         state.enhance.enhancer = value as typeof state.enhance.enhancer;
         warnIfRemoteWithoutConsent(value === "unise", state.enhance.allowUpload);
         writeForms();
+        host.refreshChrome();
       },
-      cycle: (direction) => {
-        enhanceRows[0]!.apply(direction === 1 ? cycleOf(["basic", "deepfilternet", "unise"], state.enhance.enhancer) : cycleReverse(["basic", "deepfilternet", "unise"], state.enhance.enhancer));
-      },
-    },
-    toggleRow("Allow upload", () => true, () => state.enhance.allowUpload, (value) => {
+    }),
+    toggleRow("Allow upload", () => state.enhance.enhancer === "unise", () => state.enhance.allowUpload, (value) => {
       state.enhance.allowUpload = value;
       writeForms();
     }),
@@ -525,80 +725,49 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       state.enhance.howlNotch = value;
       writeForms();
     }),
-    {
+    cycleRow({
       label: "DFN atten",
-      kind: "cycle",
       values: () => DFN_ATTEN_VALUES,
       visible: () => state.enhance.enhancer === "deepfilternet",
-      display: () => state.enhance.dfnAtten === "off" ? "off" : state.enhance.dfnAtten,
       raw: () => state.enhance.dfnAtten,
       apply: (value) => {
         state.enhance.dfnAtten = value as DfnAtten;
         writeForms();
       },
-      cycle: (direction) => {
-        enhanceRows[5]!.apply(direction === 1 ? cycleOf(DFN_ATTEN_VALUES, state.enhance.dfnAtten) : cycleReverse(DFN_ATTEN_VALUES, state.enhance.dfnAtten));
-      },
-    },
-    {
+    }),
+    cycleRow({
       label: "Profile",
-      kind: "cycle",
       values: () => ["asr", "master"],
-      visible: () => true,
-      display: () => state.enhance.profile,
       raw: () => state.enhance.profile,
       apply: (value) => {
         state.enhance.profile = value as "asr" | "master";
         writeForms();
       },
-      cycle: (direction) => {
-        enhanceRows[6]!.apply(direction === 1 ? cycleOf(["asr", "master"], state.enhance.profile) : cycleReverse(["asr", "master"], state.enhance.profile));
-      },
-    },
-    {
+    }),
+    textRow({
       label: "Output",
-      kind: "text",
       placeholder: "(next to each file)",
-      visible: () => true,
-      display: () => state.enhance.outputDir === "" ? "(next to each file)" : state.enhance.outputDir,
       raw: () => state.enhance.outputDir,
       apply: (value) => {
         state.enhance.outputDir = value;
         writeForms();
       },
-      cycle: () => undefined,
-    },
+    }),
     toggleRow("Report", () => true, () => state.enhance.report, (value) => {
       state.enhance.report = value;
       writeForms();
     }),
   ];
 
-  function toggleRow(label: string, visible: () => boolean, get: () => boolean, set: (value: boolean) => void): OptionRow {
-    return {
-      label,
-      kind: "toggle",
-      visible,
-      display: () => (get() ? `${SYM.on} on` : `${SYM.off} off`),
-      raw: () => (get() ? "on" : "off"),
-      apply: (value) => set(value === "on" || value === "true"),
-      cycle: () => set(!get()),
-    };
-  }
-
-  function cycleReverse(values: readonly string[], current: string): string {
-    const index = values.indexOf(current);
-    return values[(index - 1 + values.length) % values.length] ?? values[0]!;
-  }
-
   function visibleOptionRows(): OptionRow[] {
     return (isTranscribe ? transcribeRows : enhanceRows).filter(row => row.visible());
   }
 
   function optionRowSpecs(): RowSpec[] {
-    const inner = Math.max(20, Math.floor(optionsPane.width) - 2);
-    const valueWidth = Math.min(20, Math.max(6, inner - 17));
-    return visibleOptionRows().map((row, index) => {
+    const inner = optionsPaneInnerWidth();
+    const valueWidth = Math.max(6, inner - 21);
+    const textWidth = Math.max(6, inner - 16);
+    return visibleOptionRows().map((row) => {
       if (row.kind === "toggle") {
         return {
           cells: [
@@ -608,46 +777,101 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
           activate: () => {
             row.cycle(1);
           },
-          marker: state.optionsCursor === index ? undefined : undefined,
         };
       }
       if (row.kind === "text") {
         return {
           cells: [
             { text: row.label.padEnd(13), tone: "fg" as const },
-            { text: row.display(), tone: row.raw() === "" ? "dim" as const : "fg" as const },
+            { text: truncateEnd(row.display(), textWidth), tone: row.raw() === "" ? "dim" as const : "fg" as const },
           ],
           activate: () => openTextInput(row),
         };
       }
-      const value = row.display().slice(0, valueWidth).padEnd(valueWidth);
-      const zoneStart = 13;
+      const value = truncateEnd(row.display(), valueWidth).padEnd(valueWidth);
       return {
         cells: [
           { text: row.label.padEnd(13), tone: "fg" as const },
-          { text: `${SYM.cyclePrev} `, tone: "dim" as const },
+          { text: SYM.cyclePrev, tone: "dim" as const },
           { text: value, tone: "fg" as const },
-          { text: ` ${SYM.cycleNext}`, tone: "dim" as const },
+          { text: SYM.cycleNext, tone: "dim" as const },
         ],
         zones: [
-          { x: zoneStart, width: 2, activate: () => row.cycle(-1) },
-          { x: zoneStart + 2 + valueWidth, width: 2, activate: () => row.cycle(1) },
+          { x: 13, width: 3, activate: () => row.cycle(-1) },
+          { x: 16 + valueWidth, width: 3, activate: () => row.cycle(1) },
         ],
         activate: () => openPicker(row),
       };
     });
   }
 
+  function enhancerOptionDescription(name: string): { description?: string; descriptionTone?: Tone } {
+    if (name === "none") return {};
+    const report = state.doctor.report;
+    if (state.doctor.status !== "done" || !report) return {};
+    const enhancer = report.enhancers.find(candidate => candidate.name === name);
+    if (enhancer?.available) {
+      return {
+        description: enhancer.requiresUpload ? `${SYM.ok} ready (remote)` : `${SYM.ok} ready`,
+        descriptionTone: "ok",
+      };
+    }
+    if (enhancer?.requiresUpload || name === "unise") {
+      return { description: "remote", descriptionTone: "warn" };
+    }
+    if (enhancer) return { description: `${SYM.failed} not installed`, descriptionTone: "err" };
+    return {};
+  }
+
+  function engineOptionDescription(name: string): { description?: string; descriptionTone?: Tone } {
+    const report = state.doctor.report;
+    if (state.doctor.status !== "done" || !report) return {};
+    if (isTranscribe) {
+      const backend = report.backends.find(candidate => candidate.name === name);
+      if (backend?.available) return { description: `${SYM.ok} ready`, descriptionTone: "ok" };
+      if (name === "whisper-api") return { description: "remote", descriptionTone: "warn" };
+      if (backend) return { description: `${SYM.failed} not installed`, descriptionTone: "err" };
+      return {};
+    }
+    return enhancerOptionDescription(name);
+  }
+
+  function modelOptionDescription(value: string): { description?: string; descriptionTone?: Tone } {
+    if (!isTranscribe || state.transcribe.backend !== "transcribe-cpp") return {};
+    const backend = state.doctor.report?.backends.find(candidate => candidate.name === "transcribe-cpp");
+    const fallbackDefault = getBackend("transcribe-cpp")?.defaultModel ?? "";
+    const modelId = value !== "" ? value : backend?.defaultModel ?? fallbackDefault;
+    if (!modelId) return {};
+    const resolved = backend?.models?.find(candidate => candidate.model.id === modelId);
+    if (resolved) {
+      if ("path" in resolved) return { description: `${SYM.ok} on disk`, descriptionTone: "ok" };
+      if (resolved.status === "error") return { description: `${SYM.failed} error`, descriptionTone: "err" };
+      return { description: `downloads (~${formatBytes(resolved.bytes)})`, descriptionTone: "dim" };
+    }
+    const entry = catalogModel(modelId);
+    if (entry) {
+      const artifact = entry.artifacts.find(a => a.quant === entry.defaultQuant) ?? entry.artifacts[0];
+      const size = artifact ? ` (~${formatBytes(artifact.bytes)})` : "";
+      return { description: `downloads${size}`, descriptionTone: "dim" };
+    }
+    return {};
+  }
+
   function openPicker(row: OptionRow): void {
     const values = row.kind === "cycle" ? row.values?.() ?? [] : [];
-    const options = values.map(value => ({
-      label: value === "" ? "(engine default)" : value,
-      value,
-    }));
+    const options: PickerOption[] = values.map(value => {
+      const label = value === "" ? "(engine default)" : row.label === "Enhance" && value === "none" ? "off" : value;
+      let meta: { description?: string; descriptionTone?: Tone } = {};
+      if (row.label === "Engine") meta = engineOptionDescription(value);
+      else if (row.label === "Enhance") meta = enhancerOptionDescription(value);
+      else if (row.label === "Model") meta = modelOptionDescription(value);
+      return { label, value, ...meta };
+    });
     host.openOverlay({
       kind: "picker",
       title: row.label,
       options,
+      selected: row.raw(),
       onSelect: (value) => row.apply(value),
     });
   }
@@ -659,12 +883,15 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       initial: row.raw(),
       placeholder: row.placeholder,
       onSubmit: (value) => {
-        if (value === "") {
+        const trimmed = value.trim();
+        if (trimmed === "") {
           row.apply("");
-        } else if (row.label === "Language" && !/^[a-z]{2,3}(-[a-z]{2,4})?$/i.test(value)) {
+        } else if (row.label === "Language" && !/^[a-z]{2,3}(-[a-z]{2,4})?$/i.test(trimmed)) {
           host.toast("Not a valid value for Language", "warn");
+        } else if (row.label === "Output") {
+          row.apply(expandHome(trimmed));
         } else {
-          row.apply(value);
+          row.apply(trimmed);
         }
       },
     });
@@ -683,54 +910,247 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
 
   // --- Run area ---------------------------------------------------------------------
   function canStart(): boolean {
-    return !state.run.active && pendingTargets(state.items).length > 0;
+    return state.job === null && !state.run.active && pendingTargets(state.items).length > 0;
+  }
+
+  function readyAlternativeBackend(): BackendReadiness | undefined {
+    const report = state.doctor.report;
+    if (state.doctor.status !== "done" || !report) return undefined;
+    const available = report.backends.filter(
+      candidate => candidate.available && candidate.name !== state.transcribe.backend,
+    );
+    if (available.length === 0) return undefined;
+    for (const name of BACKEND_PREFERENCE) {
+      const match = available.find(candidate => candidate.name === name);
+      if (match) return match;
+    }
+    return available[0];
+  }
+
+  function readyAlternativeEnhancer(): EnhancerReadiness | undefined {
+    const report = state.doctor.report;
+    if (state.doctor.status !== "done" || !report) return undefined;
+    const available = report.enhancers.filter(
+      candidate => candidate.available && candidate.name !== state.enhance.enhancer,
+    );
+    if (available.length === 0) return undefined;
+    for (const name of ENHANCER_PREFERENCE) {
+      const match = available.find(candidate => candidate.name === name);
+      if (match) return match;
+    }
+    return available[0];
+  }
+
+  function switchToReadyEngine(): void {
+    if (isTranscribe) {
+      const readyAlt = readyAlternativeBackend();
+      if (!readyAlt) {
+        host.toast("No other ready engine — press F for Setup", "warn");
+        return;
+      }
+      state.transcribe.backend = readyAlt.name;
+      const supported = getBackend(readyAlt.name)?.supportedModels() ?? [];
+      if (!supported.includes(state.transcribe.model)) state.transcribe.model = "";
+      writeForms();
+      host.refreshChrome();
+      host.toast(`Switched to ${readyAlt.displayName}`, "ok");
+      return;
+    }
+    const readyEnh = readyAlternativeEnhancer();
+    if (!readyEnh) {
+      host.toast("No other ready enhancer — press F for Setup", "warn");
+      return;
+    }
+    state.enhance.enhancer = readyEnh.name as typeof state.enhance.enhancer;
+    writeForms();
+    host.refreshChrome();
+    host.toast(`Switched to ${readyEnh.displayName}`, "ok");
+  }
+
+  function unavailableSetupTarget(): string {
+    const report = state.doctor.report;
+    if (report) {
+      if (isTranscribe) {
+        const backend = report.backends.find(candidate => candidate.name === state.transcribe.backend);
+        if (!backend || !backend.available) return state.transcribe.backend;
+        if (!report.dependencies.ffmpeg.available || !report.dependencies.ffprobe.available) return "ffmpeg";
+        if (state.transcribe.enhancer !== "none") {
+          const enh = report.enhancers.find(candidate => candidate.name === state.transcribe.enhancer);
+          if (enh && !enh.available) return enh.name;
+        }
+      } else {
+        const enh = report.enhancers.find(candidate => candidate.name === state.enhance.enhancer);
+        if (!enh || !enh.available) return state.enhance.enhancer;
+        if (!report.dependencies.ffmpeg.available || !report.dependencies.ffprobe.available) return "ffmpeg";
+      }
+    }
+    return isTranscribe ? state.transcribe.backend : state.enhance.enhancer;
+  }
+
+  function isSelectedUnavailable(): boolean {
+    if (state.doctor.status === "error") return true;
+    const report = state.doctor.report;
+    if (state.doctor.status !== "done" || !report) return false;
+    const depsMissing = !report.dependencies.ffmpeg.available || !report.dependencies.ffprobe.available;
+    if (isTranscribe) {
+      const backend = report.backends.find(candidate => candidate.name === state.transcribe.backend);
+      const enh = state.transcribe.enhancer !== "none"
+        ? report.enhancers.find(candidate => candidate.name === state.transcribe.enhancer)
+        : undefined;
+      return depsMissing || !backend || !backend.available || (enh !== undefined && !enh.available);
+    }
+    const enhancer = report.enhancers.find(candidate => candidate.name === state.enhance.enhancer);
+    return depsMissing || !enhancer || !enhancer.available;
   }
 
   function readinessChunks(): TextChunk[] {
     const palette = p();
+    const inner = optionsPaneInnerWidth();
+    const maxText = Math.max(8, inner - 2);
     const chunks: TextChunk[] = [];
     const push = (text: string, tone: Tone): void => {
       chunks.push({ __isChunk: true, text, fg: toneColor(palette, tone) });
     };
-    const engine = isTranscribe ? state.transcribe.backend : null;
     const report = state.doctor.report;
+    if (state.doctor.status === "error") {
+      push(`${SYM.failed} ${truncateEnd(state.doctor.error ?? "readiness check failed", maxText)}`, "err");
+      return chunks;
+    }
     if (state.doctor.status !== "done" || !report) {
       push("… checking this machine", "dim");
       return chunks;
     }
-    if (engine) {
+    if (isTranscribe) {
+      const engine = state.transcribe.backend;
       const backend = report.backends.find(candidate => candidate.name === engine);
       if (!backend) {
-        push(`${SYM.failed} ${engine} not reported · fix in Setup`, "err");
-      } else if (backend.available) {
-        push(`${SYM.ok} ${backend.displayName} · ${backend.version ?? "ready"}${backend.source ? ` · ${backend.source}` : ""}`, "ok");
+        push(`${SYM.failed} ${truncateEnd(`${engine} not reported`, maxText)}`, "err");
+      } else if (!backend.available) {
+        push(`${SYM.failed} ${truncateEnd(backend.error ?? "unavailable", maxText)}`, "err");
+      } else if (!report.dependencies.ffmpeg.available || !report.dependencies.ffprobe.available) {
+        const missing = !report.dependencies.ffmpeg.available ? "ffmpeg" : "ffprobe";
+        push(`${SYM.failed} ${truncateEnd(`${missing} not found`, maxText)}`, "err");
       } else {
-        push(`${SYM.failed} ${backend.error ?? "unavailable"} · fix in Setup`, "err");
+        const enh = state.transcribe.enhancer !== "none"
+          ? report.enhancers.find(candidate => candidate.name === state.transcribe.enhancer)
+          : undefined;
+        if (enh && !enh.available) {
+          push(`${SYM.failed} ${truncateEnd(`${enh.displayName}: ${enh.error ?? "unavailable"}`, maxText)}`, "err");
+        } else {
+          const label = `${backend.displayName} · ${backend.version ?? "ready"}${backend.source ? ` · ${backend.source}` : ""}`;
+          push(`${SYM.ok} ${truncateEnd(label, maxText)}`, "ok");
+        }
       }
     } else {
       const enhancer = report.enhancers.find(candidate => candidate.name === state.enhance.enhancer);
-      if (enhancer?.available) {
-        push(`${SYM.ok} ${enhancer.displayName} · ${enhancer.version ?? "ready"}${enhancer.source ? ` · ${enhancer.source}` : ""}`, "ok");
+      if (!enhancer || !enhancer.available) {
+        push(`${SYM.failed} ${truncateEnd(enhancer?.error ?? "unavailable", maxText)}`, "err");
+      } else if (!report.dependencies.ffmpeg.available || !report.dependencies.ffprobe.available) {
+        const missing = !report.dependencies.ffmpeg.available ? "ffmpeg" : "ffprobe";
+        push(`${SYM.failed} ${truncateEnd(`${missing} not found`, maxText)}`, "err");
       } else {
-        push(`${SYM.failed} ${enhancer?.error ?? "unavailable"} · fix in Setup`, "err");
+        const label = `${enhancer.displayName} · ${enhancer.version ?? "ready"}${enhancer.source ? ` · ${enhancer.source}` : ""}`;
+        push(`${SYM.ok} ${truncateEnd(label, maxText)}`, "ok");
       }
     }
     return chunks;
   }
 
+  function readinessActionSpec(): { chunks: TextChunk[]; switchEndX: number } | null {
+    if (!isSelectedUnavailable()) return null;
+    const palette = p();
+    const inner = optionsPaneInnerWidth();
+    const report = state.doctor.report;
+    let readyName: string | null = null;
+    if (state.doctor.status === "done" && report) {
+      if (isTranscribe) {
+        const backend = report.backends.find(candidate => candidate.name === state.transcribe.backend);
+        if (!backend || !backend.available) {
+          readyName = readyAlternativeBackend()?.name ?? null;
+        }
+      } else {
+        const enhancer = report.enhancers.find(candidate => candidate.name === state.enhance.enhancer);
+        if (!enhancer || !enhancer.available) {
+          readyName = readyAlternativeEnhancer()?.name ?? null;
+        }
+      }
+    }
+    const chunks: TextChunk[] = [];
+    const push = (text: string, tone: Tone, bold = false): void => {
+      const chunk: TextChunk = { __isChunk: true, text, fg: toneColor(palette, tone) };
+      if (bold) chunk.attributes = 1;
+      chunks.push(chunk);
+    };
+    if (!readyName) {
+      push("→ ", "dim");
+      push("[F]", "accent", true);
+      push(" Fix in Setup", "fg");
+      return { chunks, switchEndX: 0 };
+    }
+    const sep = " · ";
+    const setupTail = "[F] Setup";
+    const fullSwitch = `→ [S] Use ${readyName} (ready)`;
+    const medSwitch = `→ [S] Use ${readyName}`;
+    if (fullSwitch.length + sep.length + setupTail.length <= inner) {
+      push("→ ", "dim");
+      push("[S]", "accent", true);
+      push(` Use ${readyName} `, "fg");
+      push("(ready)", "ok");
+      push(sep, "dim");
+      push("[F]", "accent", true);
+      push(" Setup", "fg");
+      return { chunks, switchEndX: fullSwitch.length };
+    }
+    if (medSwitch.length + sep.length + setupTail.length <= inner) {
+      push("→ ", "dim");
+      push("[S]", "accent", true);
+      push(` Use ${readyName}`, "fg");
+      push(sep, "dim");
+      push("[F]", "accent", true);
+      push(" Setup", "fg");
+      return { chunks, switchEndX: medSwitch.length };
+    }
+    const maxName = Math.max(4, inner - "[S] ".length - sep.length - setupTail.length);
+    const shortName = truncateEnd(readyName, maxName);
+    push("[S]", "accent", true);
+    push(` ${shortName}`, "fg");
+    push(sep, "dim");
+    push("[F]", "accent", true);
+    push(" Setup", "fg");
+    return { chunks, switchEndX: `[S] ${shortName}`.length };
+  }
   function modelLineText(): { text: string; tone: Tone } | null {
     if (!isTranscribe || state.transcribe.backend !== "transcribe-cpp") return null;
     const backend = state.doctor.report?.backends.find(candidate => candidate.name === "transcribe-cpp");
-    const modelId = state.transcribe.model !== "" ? state.transcribe.model : backend?.defaultModel ?? "";
+    const fallbackDefault = getBackend("transcribe-cpp")?.defaultModel ?? "";
+    const modelId = state.transcribe.model !== "" ? state.transcribe.model : backend?.defaultModel ?? fallbackDefault;
     const model = backend?.models?.find(candidate => candidate.model.id === modelId);
-    if (!backend || !model) return null;
-    return { text: describeModelResolution(model), tone: model.status === "error" ? "err" : "dim" };
+    if (model) {
+      if ("path" in model) return { text: describeModelResolution(model), tone: "dim" };
+      if (model.status === "error") return { text: describeModelResolution(model), tone: "err" };
+      return { text: `downloads on first use (~${formatBytes(model.bytes)})`, tone: "dim" };
+    }
+    const entry = catalogModel(modelId);
+    if (entry) {
+      const artifact = entry.artifacts.find(a => a.quant === entry.defaultQuant) ?? entry.artifacts[0];
+      const size = artifact ? ` (~${formatBytes(artifact.bytes)})` : "";
+      return { text: `downloads on first use${size}`, tone: "dim" };
+    }
+    if (modelId) {
+      return { text: `unknown model '${modelId}'`, tone: "err" };
+    }
+    return null;
   }
 
   function infoText(): { text: string; tone: Tone } {
     const run = state.run;
     if (run.active && run.mode === mode) {
-      return { text: `${run.done} of ${run.total} files · ${formatElapsed((Date.now() - run.startedAt) / 1000)}`, tone: "dim" };
+      const elapsedSec = (Date.now() - run.startedAt) / 1000;
+      const frac = runFraction();
+      const eta = frac >= 0.05 && frac < 1 && elapsedSec >= 4
+        ? ` · ~${formatElapsed((elapsedSec * (1 - frac)) / frac)} left`
+        : "";
+      return { text: `${run.done} of ${run.total} files · ${formatElapsed(elapsedSec)}${eta}`, tone: "dim" };
     }
     if (state.job) return { text: `Wait for ${state.job.label}`, tone: "dim" };
     const pending = pendingTargets(state.items);
@@ -748,11 +1168,12 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   }
 
   // --- Files/queue actions -------------------------------------------------------------
-  function fileSizeOf(path: string): number {
-    try {
-      return statSync(path).size;
-    } catch {
-      return 0;
+  function clearStaleRunIfQueueEmpty(): void {
+    if (state.items.length === 0 && !state.run.active) {
+      state.run.total = 0;
+      state.run.done = 0;
+      state.run.fileFraction = 0;
+      state.lastRunSummary = "";
     }
   }
 
@@ -766,13 +1187,24 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   function activateFileRow(row: FileRow | undefined, button: 0 | 2): void {
     if (!row) return;
     if (row.isDir) {
-      if (button === 2) void stageFolder(row.path);
-      else void host.loadDir(row.path);
+      if (button === 2) {
+        void stageFolder(row.path);
+      } else {
+        if (state.filterMode || state.filter.length > 0) {
+          state.filterMode = false;
+          state.filter = "";
+          filesInput.value = "";
+          filesInput.blur();
+        }
+        void host.loadDir(row.path);
+      }
       return;
     }
     if (button === 2) {
       if (row.stagedItem && row.stagedItem.status !== "running") {
         state.items = unstagePath(state.items, row.path);
+        clearStaleRunIfQueueEmpty();
+        host.refreshChrome();
         renderScreen();
       }
       return;
@@ -783,7 +1215,7 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       return;
     }
     const added = host.stagePaths([row.path]);
-    if (added > 0) host.toast(`+1 added: ${row.name}`, "ok");
+    if (added > 0) host.toast(`+1 added: ${basename(row.path)}`, "ok");
   }
 
   function activateQueueRow(item: QueueItem | undefined, button: 0 | 2): void {
@@ -794,19 +1226,48 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     }
     state.items = unstagePath(state.items, item.path);
     state.queueCursor = Math.min(state.queueCursor, Math.max(0, state.items.length - 1));
+    clearStaleRunIfQueueEmpty();
+    host.refreshChrome();
     renderScreen();
   }
-
-  async function showViewerFor(item: QueueItem): Promise<void> {
-    const { readFile } = await import("node:fs/promises");
+  async function showViewerFor(item: QueueItem | undefined): Promise<void> {
+    if (!item) {
+      host.toast("Nothing to view yet", "dim");
+      return;
+    }
     if (item.status === "done") {
-      const candidates = item.outputs ?? (item.output ? [item.output] : []);
-      const first = candidates.find(path => existsSync(path));
-      if (first) {
-        const text = first.endsWith(".wav")
-          ? "Enhanced audio written:\n" + first
-          : await readFile(first, "utf-8").catch(() => "(unreadable output)");
-        host.openOverlay({ kind: "viewer", title: basename(first), text, path: first });
+      const rawOutputs = item.outputs ?? (item.output ? [item.output] : []);
+      const uniqueOutputs = [...new Set(rawOutputs)].filter(path => existsSync(path));
+      const tabs: ViewerTab[] = [];
+      for (const filePath of uniqueOutputs) {
+        const ext = extname(filePath).slice(1).toLowerCase();
+        const label = ext || basename(filePath);
+        const text = ext === "wav"
+          ? `Enhanced audio written:\n${filePath}`
+          : await readFile(filePath, "utf-8").catch(() => "(unreadable output)");
+        tabs.push({ label, text, path: filePath });
+      }
+      if (item.reportPath && existsSync(item.reportPath) && !uniqueOutputs.includes(item.reportPath)) {
+        const raw = await readFile(item.reportPath, "utf-8").catch(() => "(unreadable report)");
+        let text = raw;
+        try {
+          text = JSON.stringify(JSON.parse(raw), null, 2);
+        } catch {
+          // Keep raw content if report is not valid JSON.
+        }
+        tabs.push({ label: "report", text, path: item.reportPath });
+      }
+      if (tabs.length > 0) {
+        const first = tabs[0]!;
+        const title = tabs.length > 1 ? basename(item.path) : basename(first.path ?? item.path);
+        host.openOverlay({
+          kind: "viewer",
+          title,
+          text: first.text,
+          path: first.path,
+          tabs,
+          activeTab: 0,
+        });
         return;
       }
       host.toast("Nothing to view yet", "dim");
@@ -832,10 +1293,8 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   }
 
   // --- Run loop ---------------------------------------------------------------------------
-  let runCancelled = false;
-
   function stopRun(): void {
-    runCancelled = true;
+    state.runCancelled = true;
     host.cancelJob();
   }
 
@@ -851,7 +1310,9 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       return;
     }
 
-    runCancelled = false;
+    const snapshotTranscribe = { ...state.transcribe };
+    const snapshotEnhance = { ...state.enhance };
+    state.runCancelled = false;
     state.run = {
       active: true,
       mode,
@@ -862,59 +1323,74 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       lastStep: "",
     };
     state.logs = ["Ready."];
+    state.logOffset = 0;
     state.lastRunSummary = "";
+    host.refreshChrome();
     let ok = 0;
     let failed = 0;
     let cancelled = 0;
 
     for (const target of targets) {
-      if (runCancelled) break;
-      const masterIndex = state.items.findIndex(item => item.path === target);
-      if (masterIndex === -1) continue;
-      state.items[masterIndex]!.status = "running";
+      if (state.runCancelled) break;
+      const startIdx = state.items.findIndex(item => item.path === target);
+      if (startIdx === -1) continue;
+      state.items[startIdx]!.status = "running";
       state.run.lastStep = "";
       state.run.fileFraction = 0;
       const args = isTranscribe
-        ? buildTranscribeArgs(state.transcribe, target)
-        : buildEnhanceArgs(state.enhance, target);
+        ? buildTranscribeArgs(snapshotTranscribe, target)
+        : buildEnhanceArgs(snapshotEnhance, target);
       const label = `${isTranscribe ? "Transcribing" : "Enhancing"} ${basename(target)}`;
       const proc = host.startJob("run", label, args, (line) => {
         const event = parseProgressLine(line);
-        if (!event) return;
-        const described = describeProgressEvent(event);
-        if (described) host.pushLog(described);
+        if (!event) {
+          const trimmed = line.trim();
+          if (trimmed.length > 0) host.pushLog(trimmed);
+          return;
+        }
         const step = stepLine(event);
         if (step) state.run.lastStep = step;
-        if (event.event === "step_progress" && event.total > 0) {
-          state.run.fileFraction = event.current / event.total;
-        }
+        const frac = progressFraction(event);
+        if (frac !== null) state.run.fileFraction = frac;
+        const described = describeProgressEvent(event);
+        if (described) host.pushLog(described);
+        else renderScreen();
       });
       if (!proc) break;
       const result = await proc.result;
-      const item = state.items[masterIndex]!;
-      if (runCancelled) {
-        state.items[masterIndex] = { ...item, status: "failed", error: "cancelled" };
+      const idx = state.items.findIndex(item => item.path === target);
+      if (state.runCancelled || result.cancelled) {
+        if (idx !== -1) {
+          state.items[idx] = { ...state.items[idx]!, status: "failed", error: "cancelled" };
+        }
         cancelled += 1;
         state.run.done += 1;
         break;
       }
       const outcome = parseRunOutcome(result.stdout);
       if (result.code === 0 && outcome.success) {
-        state.items[masterIndex] = {
-          ...item,
-          status: "done",
-          output: outcome.output,
-          outputs: outcome.outputs,
-          reportPath: outcome.reportPath,
-          error: undefined,
-        };
+        if (idx !== -1) {
+          state.items[idx] = {
+            ...state.items[idx]!,
+            status: "done",
+            output: outcome.output,
+            outputs: outcome.outputs,
+            reportPath: outcome.reportPath,
+            error: undefined,
+          };
+        }
         ok += 1;
       } else {
-        state.items[masterIndex] = {
-          ...item,
-          status: "failed",
-          error: outcome.error ?? `exit ${result.code ?? "?"}`,
-        };
+        const stderrFallback = firstMeaningfulStderrLine(result.stderr);
+        const errorMsg = outcome.error ?? stderrFallback ?? `exit ${result.code ?? "?"}`;
+        if (idx !== -1) {
+          state.items[idx] = {
+            ...state.items[idx]!,
+            status: "failed",
+            error: errorMsg,
+          };
+        }
+        host.pushLog(`${SYM.failed} ${basename(target)}: ${errorMsg}`);
         failed += 1;
       }
       state.run.done += 1;
@@ -929,9 +1405,9 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     if (cancelled > 0) summaryParts.push(`${cancelled} cancelled`);
     state.lastRunSummary = `Run done: ${summaryParts.join(" · ")}`;
     state.lastRunTone = failed + cancelled > 0 ? "warn" : "ok";
+    host.refreshChrome();
     renderScreen();
     host.toast(`Run done: ${summaryParts.join(" · ")}`, state.lastRunTone);
-    // Desktop notification (most terminals ignore it; that is fine).
     try {
       renderer.triggerNotification(`${ok} of ${targets.length} files ${mode === "transcribe" ? "transcribed" : "enhanced"}`, "media-transcriber");
     } catch {
@@ -944,43 +1420,11 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     const rows = () => fileRows();
     const cursorItem = () => rows()[Math.min(state.filesCursor, Math.max(0, rows().length - 1))];
     return {
-      "list.up": () => {
-        filesView.moveBy(-1);
-        state.filesCursor = filesView.cursor;
-      },
-      "list.down": () => {
-        filesView.moveBy(1);
-        state.filesCursor = filesView.cursor;
-      },
-      "list.pageUp": () => {
-        filesView.page(-1);
-        state.filesCursor = filesView.cursor;
-      },
-      "list.pageDown": () => {
-        filesView.page(1);
-        state.filesCursor = filesView.cursor;
-      },
-      "list.home": () => {
-        filesView.home();
-        state.filesCursor = filesView.cursor;
-      },
-      "list.end": () => {
-        filesView.end();
-        state.filesCursor = filesView.cursor;
-      },
+      ...navCommands(filesView, (cursor) => {
+        state.filesCursor = cursor;
+      }),
       "files.open": () => {
-        if (state.filterMode) {
-          exitFilterMode(true);
-          return;
-        }
-        const row = cursorItem();
-        if (row?.isDir) void host.loadDir(row.path);
-        else if (row && !row.stagedItem && isSupportedMediaPath(row.path)) {
-          host.stagePaths([row.path]);
-          host.toast(`+1 added: ${row.name}`, "ok");
-        } else if (row && !row.stagedItem) {
-          host.toast("Unsupported format (audio and video only)", "warn");
-        }
+        activateFileRow(cursorItem(), 0);
       },
       "files.parent": () => {
         if (state.filterMode) {
@@ -997,25 +1441,36 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
         else if (row.stagedItem) {
           if (row.stagedItem.status !== "running") {
             state.items = unstagePath(state.items, row.path);
+            clearStaleRunIfQueueEmpty();
+            host.refreshChrome();
             renderScreen();
           }
         } else if (!isSupportedMediaPath(row.path)) {
           host.toast("Unsupported format (audio and video only)", "warn");
         } else {
           host.stagePaths([row.path]);
-          host.toast(`+1 added: ${row.name}`, "ok");
+          host.toast(`+1 added: ${basename(row.path)}`, "ok");
         }
       },
       "files.stageAll": () => {
-        const mediaRows = state.dirEntries.filter(entry => !entry.isDir && entry.supported);
+        const filtering = state.filter.length > 0;
+        const candidates = filtering
+          ? fileRows().filter(r => !r.isDir && isSupportedMediaPath(r.path)).map(r => r.path)
+          : state.dirEntries.filter(entry => !entry.isDir && entry.supported).map(entry => entry.path);
+        if (candidates.length === 0) {
+          host.toast("No media files here", "dim");
+          return;
+        }
         const stagedPaths = new Set(state.items.map(item => item.path));
-        const allStaged = mediaRows.every(entry => stagedPaths.has(entry.path));
+        const allStaged = candidates.every(path => stagedPaths.has(path));
         if (allStaged) {
-          for (const entry of mediaRows) state.items = unstagePath(state.items, entry.path);
+          for (const path of candidates) state.items = unstagePath(state.items, path);
+          clearStaleRunIfQueueEmpty();
+          host.refreshChrome();
           renderScreen();
-          host.toast(`cleared this folder`, "dim");
+          host.toast(filtering ? "cleared search matches" : "cleared this folder", "dim");
         } else {
-          const added = host.stagePaths(mediaRows.map(entry => entry.path));
+          const added = host.stagePaths(candidates);
           host.toast(`+${added} added`, "ok");
         }
       },
@@ -1024,8 +1479,11 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
         void host.loadDir(state.cwd);
       },
       "files.search": () => {
+        host.focus("files");
         state.filterMode = true;
-        filesInput.focus();
+        queueMicrotask(() => {
+          if (state.filterMode) filesInput.focus();
+        });
         void host.refreshFilterScan();
       },
       "files.reload": () => {
@@ -1038,14 +1496,18 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
           initial: "",
           placeholder: "go to directory or file…",
           onSubmit: (value) => {
-            const target = resolve(state.cwd, value.trim() || ".");
+            const trimmed = value.trim();
+            const target = resolve(state.cwd, trimmed ? expandHome(trimmed) : ".");
             if (!existsSync(target)) {
               host.toast(`No such path: ${target}`, "err");
             } else if (statSync(target).isDirectory()) {
               void host.loadDir(target);
+            } else if (!isSupportedMediaPath(target)) {
+              host.toast(`Unsupported format (audio and video only): ${basename(target)}`, "warn");
             } else {
-              host.stagePaths([target]);
-              host.toast(`+1 added: ${basename(target)}`, "ok");
+              const added = host.stagePaths([target]);
+              if (added > 0) host.toast(`+1 added: ${basename(target)}`, "ok");
+              else host.toast(`Already in queue: ${basename(target)}`, "dim");
             }
           },
         });
@@ -1061,37 +1523,18 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     if (!keepText) {
       state.filter = "";
       filesInput.value = "";
+      state.filesCursor = 0;
     }
     filesInput.blur();
-    state.filesCursor = 0;
     renderScreen();
   }
 
   function queuePaneCommands(): Record<string, () => void> {
     const cursorItem = () => state.items[Math.min(state.queueCursor, Math.max(0, state.items.length - 1))];
-    const move = (delta: number): void => {
-      queueView.moveBy(delta);
-      state.queueCursor = queueView.cursor;
-    };
     return {
-      "list.up": () => move(-1),
-      "list.down": () => move(1),
-      "list.pageUp": () => {
-        queueView.page(-1);
-        state.queueCursor = queueView.cursor;
-      },
-      "list.pageDown": () => {
-        queueView.page(1);
-        state.queueCursor = queueView.cursor;
-      },
-      "list.home": () => {
-        queueView.home();
-        state.queueCursor = queueView.cursor;
-      },
-      "list.end": () => {
-        queueView.end();
-        state.queueCursor = queueView.cursor;
-      },
+      ...navCommands(queueView, (cursor) => {
+        state.queueCursor = cursor;
+      }),
       "queue.remove": () => {
         const item = cursorItem();
         if (!item) return;
@@ -1101,6 +1544,8 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
         }
         state.items = unstagePath(state.items, item.path);
         state.queueCursor = Math.min(state.queueCursor, Math.max(0, state.items.length - 1));
+        clearStaleRunIfQueueEmpty();
+        host.refreshChrome();
         renderScreen();
         host.toast(`Removed ${basename(item.path)}`, "dim");
       },
@@ -1110,11 +1555,32 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
           host.toast("Nothing to remove", "dim");
           return;
         }
-        const keep = state.items.filter(item => item.status === "running" || item.status === "failed" || item.status === "pending");
-        state.items = keep;
+        state.items = state.items.filter(item => item.status === "running" || item.status === "failed" || item.status === "pending");
         state.queueCursor = 0;
+        clearStaleRunIfQueueEmpty();
+        host.refreshChrome();
         renderScreen();
         host.toast(`Removed ${removable.length} finished files`, "dim");
+      },
+      "queue.clearAll": () => {
+        const removable = state.items.filter(item => item.status !== "running");
+        if (removable.length === 0) {
+          host.toast(state.items.length > 0 ? "still running — waits for the run to finish" : "Queue is already empty", "dim");
+          return;
+        }
+        state.items = state.items.filter(item => item.status === "running");
+        state.queueCursor = 0;
+        clearStaleRunIfQueueEmpty();
+        host.refreshChrome();
+        renderScreen();
+        host.toast(`Cleared ${removable.length} file${removable.length === 1 ? "" : "s"} from queue`, "dim");
+      },
+      "queue.copyPath": () => {
+        const item = cursorItem();
+        if (!item) return;
+        const primary = item.output ?? item.outputs?.[0];
+        if (primary) host.copyText(primary, "output path");
+        else host.copyText(item.path, "path");
       },
       "queue.openOutput": () => openOutput(cursorItem()),
       "queue.view": () => void showViewerFor(cursorItem()),
@@ -1122,43 +1588,39 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   }
 
   function optionsPaneCommands(): Record<string, () => void> {
-    const move = (delta: number): void => {
-      optionsView.moveBy(delta);
-      state.optionsCursor = optionsView.cursor;
-    };
     const rows = () => visibleOptionRows();
+    const currentRow = () => {
+      const list = rows();
+      if (list.length === 0) return undefined;
+      const clamped = Math.min(Math.max(0, state.optionsCursor), list.length - 1);
+      state.optionsCursor = clamped;
+      return list[clamped];
+    };
     return {
-      "list.up": () => move(-1),
-      "list.down": () => move(1),
-      "list.pageUp": () => {
-        optionsView.page(-1);
-        state.optionsCursor = optionsView.cursor;
-      },
-      "list.pageDown": () => {
-        optionsView.page(1);
-        state.optionsCursor = optionsView.cursor;
-      },
-      "list.home": () => {
-        optionsView.home();
-        state.optionsCursor = optionsView.cursor;
-      },
-      "list.end": () => {
-        optionsView.end();
-        state.optionsCursor = optionsView.cursor;
-      },
+      ...navCommands(optionsView, (cursor) => {
+        state.optionsCursor = cursor;
+      }),
       "options.previous": () => {
-        rows()[state.optionsCursor]?.cycle(-1);
+        currentRow()?.cycle(-1);
       },
       "options.next": () => {
-        rows()[state.optionsCursor]?.cycle(1);
+        currentRow()?.cycle(1);
       },
       "options.edit": () => {
-        const row = rows()[state.optionsCursor];
+        const row = currentRow();
         if (!row) return;
         if (row.kind === "toggle") row.cycle(1);
         else if (row.kind === "text") openTextInput(row);
         else openPicker(row);
       },
+      "workbench.fixInSetup": () => {
+        host.openSetupFor(unavailableSetupTarget());
+      },
+      "workbench.useReadyEngine": () => {
+        switchToReadyEngine();
+      },
+      "workbench.logUp": () => scrollLog(1),
+      "workbench.logDown": () => scrollLog(-1),
       "run.start": () => {
         void startRun(false);
       },
@@ -1167,15 +1629,13 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       },
       "run.cancel": () => {
         if (state.run.active && state.run.mode === mode) stopRun();
+        else host.cancelJob();
       },
-      "queue.openOutput": () => openOutput(state.items[Math.min(state.queueCursor, Math.max(0, state.items.length - 1))]),
-      "queue.view": () => void showViewerFor(state.items[Math.min(state.queueCursor, Math.max(0, state.items.length - 1))]),
       "app.escape": () => {
-        if (state.filterMode) exitFilterMode(false);
+        if (state.filterMode || state.filter.length > 0) exitFilterMode(false);
       },
     };
   }
-
   // --- Filter input ------------------------------------------------------------------------------
   filesInput.on(InputRenderableEvents.INPUT, (value: string) => {
     state.filter = value;
@@ -1185,28 +1645,56 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
 
   // --- Rendering ------------------------------------------------------------------------------------
   function renderFiles(): void {
-    filesPane.title = state.filterMode && state.filter ? "Search results" : `Files  ${folderTail()}`;
-    filesPane.bottomTitle = filesBottomTitle();
+    if (!state.filterMode && filesInput.value !== state.filter) {
+      filesInput.value = state.filter;
+    }
+    filesInput.textColor = toneColor(p(), "fg");
     const rows = fileRowSpecs();
-    filesView.setRows(rows);
-    filesView.setCursor(state.filesCursor);
+    state.filesCursor = filesView.setRows(rows, state.filesCursor);
+    const rawTitle = state.filter.length > 0 ? "Search results" : `Files  ${folderTail()}`;
+    filesPane.title = fitBorderTitle(rawTitle, filesPaneWidth());
+    filesPane.bottomTitle = filesBottomTitle();
   }
 
   function renderQueue(): void {
-    queuePane.title = "Queue";
+    state.queueCursor = queueView.setRows(queueRowSpecs(), state.queueCursor);
+    queuePane.title = fitBorderTitle("Queue", queuePaneWidth());
     queuePane.bottomTitle = queueBottomTitle();
-    queueView.setRows(queueRowSpecs());
-    queueView.setCursor(state.queueCursor);
   }
 
+  let lastStyledOptionsListH = -1;
   function renderOptions(): void {
     const rows = optionRowSpecs();
-    optionsView.setRows(rows);
-    optionsView.setCursor(state.optionsCursor);
+    const maxVisible = optionsVisibleCount();
+    const desiredListHeight = Math.min(rows.length, maxVisible);
+    if (lastStyledOptionsListH !== desiredListHeight) {
+      lastStyledOptionsListH = desiredListHeight;
+      optionsListHost.height = desiredListHeight;
+    }
+    state.optionsCursor = optionsView.setRows(rows, state.optionsCursor);
+
+    const measuredListH = Math.floor(optionsListHost.height);
+    const actualVisible = measuredListH > 0 ? Math.min(maxVisible, measuredListH) : maxVisible;
+    optionsPane.title = fitBorderTitle(isTranscribe ? "Transcribe options" : "Enhance options", optionsPaneWidth());
+    optionsPane.bottomTitle = rows.length > actualVisible
+      ? fitBorderTitle(`${state.optionsCursor + 1}/${rows.length} · ↑↓ scroll`, optionsPaneWidth())
+      : undefined;
 
     readinessLine.content = new StyledText(readinessChunks());
+    const actionSpec = readinessActionSpec();
+    if (actionSpec) {
+      actionSwitchEndX = actionSpec.switchEndX;
+      readinessActionLine.content = new StyledText(actionSpec.chunks);
+      readinessActionLine.visible = true;
+    } else {
+      actionSwitchEndX = 0;
+      readinessActionLine.content = "";
+      readinessActionLine.visible = false;
+    }
+
     const modelInfo = modelLineText();
-    modelLine.content = modelInfo ? `  ${modelInfo.text}` : "";
+    const modelMax = Math.max(8, optionsPaneInnerWidth() - 2);
+    modelLine.content = modelInfo ? `  ${truncateEnd(modelInfo.text, modelMax)}` : "";
     modelLine.fg = toneColor(p(), modelInfo?.tone ?? "dim");
     modelLine.visible = modelInfo !== null;
     startButton.update();
@@ -1215,16 +1703,17 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     infoLine.content = info.text;
     infoLine.fg = toneColor(p(), info.tone);
 
+    const sameModeRun = state.run.mode === mode;
     const fraction = runFraction();
     meterLine.content = `${meter(fraction, 20)} ${Math.round(fraction * 100)}%`;
     meterLine.fg = toneColor(p(), "dim");
-    meterLine.visible = state.run.total > 0;
+    meterLine.visible = sameModeRun && state.run.total > 0;
 
-    if (state.run.active && state.run.mode === mode) {
+    if (state.run.active && sameModeRun) {
       stepLineText.content = state.run.lastStep;
       stepLineText.fg = toneColor(p(), "dim");
       stepLineText.visible = true;
-    } else if (state.lastRunSummary) {
+    } else if (sameModeRun && state.lastRunSummary) {
       stepLineText.content = state.lastRunSummary;
       stepLineText.fg = toneColor(p(), state.lastRunTone);
       stepLineText.visible = true;
@@ -1235,33 +1724,76 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     renderLog();
   }
 
+  function logVisibleLines(): number {
+    const measured = Math.floor(logHost.height);
+    if (measured > 0) return Math.max(1, measured);
+    return Math.max(3, renderer.height - optionsVisibleCount() - 15);
+  }
+
+  function scrollLog(delta: number): void {
+    const maxOffset = Math.max(0, state.logs.length - logVisibleLines());
+    const next = Math.min(maxOffset, Math.max(0, state.logOffset + delta));
+    if (next === state.logOffset) return;
+    state.logOffset = next;
+    renderLog();
+    renderer.requestRender();
+  }
+
   function renderLog(): void {
-    for (const child of [...logHost.getChildren()]) logHost.remove(child);
-    const visible = Math.max(3, renderer.height - Math.min(12, Math.max(4, renderer.height - 13)) - 16);
+    const palette = p();
+    const visible = logVisibleLines();
     state.logOffset = Math.min(state.logOffset, Math.max(0, state.logs.length - visible));
+
+    const headerWidth = Math.max(10, optionsPaneInnerWidth());
+    const label = state.logOffset > 0 ? `─ Log (+${state.logOffset}) ` : "─ Log ";
+    logHeader.content = `${label}${"─".repeat(Math.max(1, headerWidth - label.length))}`;
+    logHeader.fg = toneColor(palette, "dim");
+
     const end = state.logs.length - state.logOffset;
     const slice = state.logs.slice(Math.max(0, end - visible), end);
-    const palette = p();
-    for (const line of slice) {
-      const tone: Tone = line.startsWith("✓") ? "ok" : line.startsWith("✗") ? "err" : line.startsWith("▶") ? "accent" : "dim";
-      const text = new TextRenderable(renderer, {
-        content: line,
-        fg: toneColor(palette, tone),
+
+    while (logLines.length > visible) {
+      const line = logLines.pop()!;
+      if (line.parent === logHost) logHost.remove(line);
+    }
+    while (logLines.length < visible) {
+      const line = new TextRenderable(renderer, {
+        content: "",
         height: 1,
+        width: "100%",
         overflow: "hidden",
+        wrapMode: "none",
       });
-      logHost.add(text);
+      logLines.push(line);
+      logHost.add(line);
+    }
+
+    for (let i = 0; i < logLines.length; i += 1) {
+      const node = logLines[i]!;
+      const text = slice[i];
+      if (text === undefined) {
+        node.content = "";
+        node.visible = false;
+      } else {
+        const tone: Tone = text.startsWith(SYM.ok)
+          ? "ok"
+          : text.startsWith(SYM.failed)
+            ? "err"
+            : text.startsWith(SYM.running)
+              ? "accent"
+              : "dim";
+        node.content = text;
+        node.fg = toneColor(palette, tone);
+        node.visible = true;
+      }
     }
   }
 
-  logPane.onMouseScroll = (event) => {
+  logContainer.onMouseScroll = (event) => {
     const scroll = event.scroll;
     if (!scroll) return;
     const step = Math.max(1, scroll.delta);
-    if (scroll.direction === "up") state.logOffset = Math.min(400, state.logOffset + step);
-    else state.logOffset = Math.max(0, state.logOffset - step);
-    renderLog();
-    renderer.requestRender();
+    scrollLog(scroll.direction === "up" ? step : -step);
   };
 
   let parentBox: BoxRenderable | null = null;
@@ -1281,16 +1813,20 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     }
   }
 
+  let lastFilesW = -1;
+  let lastQueueW = -1;
+  let lastOptionsW = -1;
+  let lastOptionsListH = -1;
+
   const screen: Screen = {
     id: mode,
     panes: ["files", "queue", "options"],
     mount(hostBox: BoxRenderable): void {
       parentBox = hostBox;
-      // Registered at mount so the mounted screen owns the shared ids.
       ctx.register("files", filesPane);
       ctx.register("queue", queuePane);
       ctx.register("options", optionsPane);
-      ctx.register("log", logPane);
+      ctx.register("log", logContainer);
       ctx.register("button:start", startButton);
       relayout();
       hostBox.add(root);
@@ -1298,15 +1834,32 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       root.add(optionsPane);
     },
     destroy(): void {
-      root.remove(filesColumn);
-      root.remove(optionsPane);
-      if (parentBox) parentBox.remove(root);
+      lastFilesW = -1;
+      lastQueueW = -1;
+      lastOptionsW = -1;
+      lastOptionsListH = -1;
+      lastStyledOptionsListH = -1;
+      filesView.dispose();
+      queueView.dispose();
+      optionsView.dispose();
+      ctx.unregister("files");
+      ctx.unregister("queue");
+      ctx.unregister("options");
+      ctx.unregister("log");
+      ctx.unregister("button:start");
+      if (filesColumn.parent === root) root.remove(filesColumn);
+      if (optionsPane.parent === root) root.remove(optionsPane);
+      if (parentBox && root.parent === parentBox) parentBox.remove(root);
     },
     render(): void {
       renderScreen();
     },
     onEnter(): void {
       if (!state.doctor.report && state.doctor.status !== "running") host.refreshDoctor();
+    },
+    onBlur(): void {
+      state.filterMode = false;
+      filesInput.blur();
     },
     commands(): Record<string, () => void> {
       const base = { ...filesPaneCommands(), ...queuePaneCommands(), ...optionsPaneCommands() };
@@ -1317,12 +1870,31 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
           : optionsPaneCommands();
       const all = { ...base, ...focused };
       if (state.filterMode) {
+        all["list.up"] = () => {
+          filesView.moveBy(-1);
+          state.filesCursor = filesView.cursor;
+        };
+        all["list.down"] = () => {
+          filesView.moveBy(1);
+          state.filesCursor = filesView.cursor;
+        };
+        all["list.pageUp"] = () => {
+          filesView.page(-1);
+          state.filesCursor = filesView.cursor;
+        };
+        all["list.pageDown"] = () => {
+          filesView.page(1);
+          state.filesCursor = filesView.cursor;
+        };
         all["app.nextPane"] = () => {
           exitFilterMode(true);
           host.focus("queue");
         };
+        all["app.prevPane"] = () => {
+          exitFilterMode(true);
+          host.focus("rail");
+        };
         all["app.escape"] = () => exitFilterMode(false);
-        all["files.open"] = () => exitFilterMode(true);
       }
       return all;
     },
@@ -1335,15 +1907,34 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     },
   };
 
-  // Keep list row counts correct when the panes resize.
+  // Re-measure text widths and border titles whenever pane sizes change.
   const refit = (): void => {
+    if (rendering) return;
+    const fw = Math.floor(filesPane.width);
+    const qw = Math.floor(queuePane.width);
+    const ow = Math.floor(optionsPane.width);
+    const olh = Math.floor(optionsListHost.height);
+    if (fw !== lastFilesW || qw !== lastQueueW || ow !== lastOptionsW || olh !== lastOptionsListH) {
+      lastFilesW = fw;
+      lastQueueW = qw;
+      lastOptionsW = ow;
+      lastOptionsListH = olh;
+      renderScreen();
+      return;
+    }
     filesView.fit();
     queueView.fit();
     optionsView.fit();
+    renderLog();
   };
   filesPane.onSizeChange = refit;
   queuePane.onSizeChange = refit;
   optionsPane.onSizeChange = refit;
+  const prevOptionsListResize = optionsListHost.onSizeChange;
+  optionsListHost.onSizeChange = () => {
+    prevOptionsListResize?.();
+    refit();
+  };
 
   return screen;
 }

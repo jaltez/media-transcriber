@@ -3,7 +3,7 @@ import type { DependencyStatus } from "../types/index.js";
 import { checkFfmpeg } from "../deps/ffmpeg.js";
 import type { AudioEnhancer, DenoiseRequest, DenoiseResult } from "./types.js";
 
-const INSTALL_HINT = "FFmpeg is required. Run 'media-transcriber setup whisper-local' for guided FFmpeg installation.";
+const INSTALL_HINT = "FFmpeg is required. Run 'media-transcriber setup ffmpeg' for guided FFmpeg installation.";
 
 /**
  * Zero-dependency enhancement engine built on ffmpeg's afftdn spectral denoiser.

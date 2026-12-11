@@ -55,25 +55,22 @@ function respawn(runtime: string, runtimeArgs: string[], startDir?: string): num
 export function tuiRuntimeAvailable(): boolean {
   const bunVersion = process.versions.bun;
   if (bunVersion) return atLeast(bunVersion, BUN_MIN);
-  if (
-    atLeast(process.versions.node, NODE_MIN)
-    && process.execArgv.some((arg) => arg.includes("experimental-ffi"))
-  ) {
+  if (atLeast(process.versions.node, NODE_MIN)) {
     return true;
   }
   return findBun() !== null;
 }
 
 export const TUI_RUNTIME_NOTE = [
-  "This terminal cannot open the interactive UI yet: it needs Bun >= 1.3.14 (https://bun.sh) or Node.js >= 26.4 started with --experimental-ffi.",
+  "This terminal cannot open the interactive UI yet: it needs Bun >= 1.3.14 (https://bun.sh) or Node.js >= 26.4.",
   "",
   "Every other command above works on your current runtime.",
 ].join("\n");
 
 const INCOMPATIBLE_MESSAGE = `
 The interactive TUI requires a runtime with OpenTUI native support:
-  • Bun >= 1.3.14            (recommended: bun install -y bun; or https://bun.sh)
-  • Node.js >= 26.4 with --experimental-ffi
+  • Bun >= 1.3.14            (recommended: https://bun.sh)
+  • Node.js >= 26.4          (auto-restarted with --experimental-ffi)
 
 Every other media-transcriber command works on your current runtime.
 `.trim();

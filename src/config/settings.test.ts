@@ -5,13 +5,15 @@ import { join } from "node:path";
 import {
   DEFAULT_SETTINGS,
   SETTINGS_ENV,
+  customizedSettingKeys,
   effective,
   loadSettings,
+  loadSettingsOrDefaults,
   parseSettings,
   saveSettings,
   settingsPath,
+  updateSettingKey,
 } from "./settings.js";
-
 describe("settings", () => {
   let dir: string;
   let file: string;
@@ -63,9 +65,46 @@ describe("settings", () => {
     settings.enhance.report = true;
     await saveSettings(settings);
     expect(await loadSettings()).toEqual(settings);
-    expect(await readFile(file, "utf-8")).toContain("\"backend\": \"transcribe-cpp\"");
+    const diskText = await readFile(file, "utf-8");
+    expect(diskText).toContain("\"backend\": \"transcribe-cpp\"");
+    expect(diskText).not.toContain("\"device\"");
+    expect(customizedSettingKeys(settings)).toEqual([
+      "transcribe.backend",
+      "transcribe.splitThreshold",
+      "enhance.report",
+    ]);
     const entries = await readdir(dir);
     expect(entries.filter(name => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("rejects invalid settings in saveSettings before touching disk", async () => {
+    const bad = structuredClone(DEFAULT_SETTINGS);
+    (bad.transcribe as Record<string, unknown>)["enhancer"] = "off";
+    await expect(saveSettings(bad)).rejects.toThrowError(/^transcribe\.enhancer:/);
+    expect(await loadSettings()).toEqual(DEFAULT_SETTINGS);
+    expect(() => parseSettings({ transcribe: { backend: "bogus-engine" } }))
+      .toThrowError(/^transcribe\.backend:/);
+  });
+  it("repairs a single broken key via updateSettingKey without wiping other overrides", async () => {
+    await writeFile(
+      file,
+      JSON.stringify({ transcribe: { backend: "transcribe-cpp", enhancer: "off" } }),
+      "utf-8",
+    );
+    const fallback = await loadSettingsOrDefaults();
+    expect(fallback.error).toBeDefined();
+    expect(fallback.settings).toEqual(DEFAULT_SETTINGS);
+
+    const repaired = await updateSettingKey("transcribe.enhancer", "none");
+    expect(repaired.transcribe.backend).toBe("transcribe-cpp");
+    expect(repaired.transcribe.enhancer).toBe("none");
+    expect((await loadSettings()).transcribe.backend).toBe("transcribe-cpp");
+  });
+
+  it("does not mutate DEFAULT_SETTINGS when file is missing", async () => {
+    const loaded = await loadSettings();
+    loaded.transcribe.backend = "parakeet";
+    expect(DEFAULT_SETTINGS.transcribe.backend).toBe("whisper-local");
   });
 
   it("effective prefers flag, then saved, then fallback", () => {

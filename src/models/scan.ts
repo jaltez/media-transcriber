@@ -358,7 +358,7 @@ export async function scanModels(options: ScanOptions = {}): Promise<ScanResult>
   }
   await Promise.all(repositories.map((repo) => inspectHubRepo(repo.dir, repo.label)));
 
-  if (options.deep) {
+  if (options.deep || (options.paths && options.paths.length > 0)) {
     const roots = options.paths?.length
       ? options.paths
       : [homedir(), ...(await windowsProfiles())];
