@@ -300,12 +300,14 @@ try {
   // --- Click on the Queue pane empty state does nothing ----------------------------
   const queueRect = app.test.rectOf("queue");
   if (queueRect) {
-    await setup.mockMouse.click(queueRect.x + 2, queueRect.y + 3);
+    await setup.mockMouse.click(queueRect.x + 2, queueRect.y + 1);
     await settle();
     check("click on the queue empty state stages nothing", app.test.state().items.length === 0);
+    check("clicking the queue pane focuses it", app.test.state().focus === "queue");
     // the click focused the queue pane; hand focus back for the next phase
     await setup.mockInput.pressKey("\u001b[Z");
     await settle();
+    check("shift+tab hands focus back to files", app.test.state().focus === "files");
   }
 
   // --- Wheel moves the file cursor --------------------------------------------------
@@ -323,6 +325,9 @@ try {
   await setup.mockInput.pressKey(KeyCodes.TAB);
   await settle();
   check("tab moves focus to the options", app.test.state().focus === "options");
+  await setup.mockInput.pressKey(KeyCodes.TAB);
+  await settle();
+  check("tab reaches the log strip after options", app.test.state().focus === "log");
   await setup.mockInput.pressKey(KeyCodes.TAB);
   await settle();
   check("tab wraps back through the rail", app.test.state().focus === "rail");
@@ -732,7 +737,81 @@ try {
   await narrow.renderOnce();
   const narrowFrame = narrow.captureCharFrame();
   check("narrow 84x24 renders workbench cleanly", narrowFrame.includes("media-transcriber") && narrowFrame.includes("Engine"));
+  check("the log strip starts folded on a short terminal", narrowFrame.includes("─ Log ─ Ready."));
   narrowApp.destroy();
+
+  // --- Wide layout: staged files sit beside the options pane, never under it ------
+  // Regression: flex sized the panes from row text content, collapsing the queue
+  // pane onto the options pane once files were staged (overlap at >= 150 cols).
+  const wide = await createTestRenderer({ width: 160, height: 40, enableMouseMovement: true, exitOnCtrlC: false });
+  const wideApp = createTuiApp(wide.renderer, dir, deps);
+  await waitMs(60);
+  await wide.mockInput.pressKey(KeyCodes.ARROW_DOWN); // clip.wav
+  await wide.mockInput.pressKey(" ");
+  await waitMs(80);
+  await wide.renderOnce();
+  const wideFrame = wide.captureCharFrame();
+  const wideQueue = wideApp.test.rectOf("queue");
+  const wideOptions = wideApp.test.rectOf("options");
+  check(
+    "wide layout keeps the queue pane beside the options pane",
+    wideQueue !== undefined && wideOptions !== undefined
+      && wideQueue.x + wideQueue.width <= wideOptions.x
+      && wideQueue.width >= 24,
+    `queue=${JSON.stringify(wideQueue)} options=${JSON.stringify(wideOptions)}`,
+  );
+  check("wide layout renders the queue pane title", wideFrame.includes("┌─Queue"));
+  const bleedLines = wideFrame.split("\n").map(line => line.slice(wideOptions?.x ?? 0)).filter(line => line.includes("clip.wav"));
+  check("staged files never bleed into the options pane", bleedLines.length === 0, bleedLines.join(" | "));
+  check("wide layout renders the expanded log strip", wideFrame.includes("─ Log ─────"));
+
+  // --- L folds the log strip to its one-line report ------------------------------
+  await wide.mockInput.pressKey("L");
+  await wide.renderOnce();
+  const foldedFrame = wide.captureCharFrame();
+  check("L folds the log into the header line", foldedFrame.includes("─ Log ─ Ready.") && !foldedFrame.includes("─ Log ─────"));
+  await wide.mockInput.pressKey("L");
+  await wide.renderOnce();
+  check("L expands the log strip again", wide.captureCharFrame().includes("─ Log ─────"));
+
+  // --- ] widens the focused Files pane and saves the split ------------------------
+  const filesBefore = wideApp.test.rectOf("files");
+  if (filesBefore) {
+    await wide.mockInput.pressKey("]");
+    await wide.renderOnce();
+    const filesAfter = wideApp.test.rectOf("files");
+    check("] widens the focused Files pane", (filesAfter?.width ?? 0) > (filesBefore?.width ?? 0), `before=${filesBefore?.width} after=${filesAfter?.width}`);
+    check("the files share persists to settings", wideApp.test.state().settings.tui.filesShare === 0.7);
+    const wideQueueAfter = wideApp.test.rectOf("queue");
+    const wideOptionsAfter = wideApp.test.rectOf("options");
+    check(
+      "widening Files keeps the queue clear of the options pane",
+      wideQueueAfter !== undefined && wideOptionsAfter !== undefined && wideQueueAfter.x + wideQueueAfter.width <= wideOptionsAfter.x,
+      `queue=${JSON.stringify(wideQueueAfter)} options=${JSON.stringify(wideOptionsAfter)}`,
+    );
+    await wide.mockInput.pressKey("[");
+    await wide.renderOnce();
+    check("[ narrows the focused pane back", wideApp.test.rectOf("files")?.width === filesBefore?.width);
+  }
+
+  // --- ] widens the focused options pane and saves the width ----------------------
+  await wide.mockInput.pressKey(KeyCodes.TAB); // files -> queue
+  await wide.mockInput.pressKey(KeyCodes.TAB); // queue -> options
+  await wide.renderOnce();
+  const optionsBefore = wideApp.test.rectOf("options");
+  await wide.mockInput.pressKey("]");
+  await wide.renderOnce();
+  check("] widens the focused options pane", (wideApp.test.rectOf("options")?.width ?? 0) > (optionsBefore?.width ?? 0), `before=${optionsBefore?.width} after=${wideApp.test.rectOf("options")?.width}`);
+  check("the options width persists to settings", wideApp.test.state().settings.tui.optionsWidth === 56);
+
+  // --- Log pane: focus it and scroll without crashing ------------------------------
+  await wide.mockInput.pressKey(KeyCodes.TAB); // options -> log
+  await wide.renderOnce();
+  await wide.mockInput.pressKey(KeyCodes.ARROW_UP);
+  await wide.mockInput.pressKey(KeyCodes.HOME);
+  await wide.renderOnce();
+  check("the log pane scrolls without crashing", !exitedEarly);
+  wideApp.destroy();
 
   const tiny = await createTestRenderer({ width: 60, height: 18, enableMouseMovement: false, exitOnCtrlC: false });
   const tinyApp = createTuiApp(tiny.renderer, dir, deps);

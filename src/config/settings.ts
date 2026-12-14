@@ -65,6 +65,10 @@ export const settingsSchema = z.object({
     .object({
       theme: z.enum(["auto", "dark", "light"]).default("auto"),
       lastFolder: z.string().default(""),
+      /** Fixed Transcribe/Enhance options pane width in columns (unset = auto by terminal width). */
+      optionsWidth: z.number().int().min(30).max(80).optional(),
+      /** Wide-layout share of the left column given to the Files pane, 0.35-0.75. */
+      filesShare: z.number().min(0.35).max(0.75).optional(),
     })
     .default({}),
 });
@@ -324,6 +328,24 @@ function parseTrimmed(value: string): string {
   return value.trim();
 }
 
+function parseOptionsWidth(value: string): number {
+  const v = value.trim();
+  const n = Number(v);
+  if (!/^\d+$/.test(v) || !Number.isInteger(n) || n < 30 || n > 80) {
+    throw new Error("tui.optionsWidth must be a whole number from 30 to 80");
+  }
+  return n;
+}
+
+function parseFilesShare(value: string): number {
+  const v = value.trim();
+  const n = Number(v);
+  if (Number.isNaN(n) || n < 0.35 || n > 0.75) {
+    throw new Error("tui.filesShare must be a number from 0.35 to 0.75");
+  }
+  return n;
+}
+
 /** Every settable key with its parser and built-in default (drives `config set/get/reset`). */
 export const SETTINGS_KEYS: readonly SettingsKeyDef[] = [
   { key: "transcribe.backend", parse: parseBackend, default: DEFAULT_SETTINGS.transcribe.backend },
@@ -350,6 +372,8 @@ export const SETTINGS_KEYS: readonly SettingsKeyDef[] = [
   { key: "enhanceOptions.dfnAtten", parse: parseInt0to40, default: DEFAULT_SETTINGS.enhanceOptions.dfnAtten },
   { key: "tui.theme", parse: parseEnum("tui.theme", ["auto", "dark", "light"]), default: DEFAULT_SETTINGS.tui.theme },
   { key: "tui.lastFolder", parse: parseTrimmed, default: DEFAULT_SETTINGS.tui.lastFolder },
+  { key: "tui.optionsWidth", parse: parseOptionsWidth, default: DEFAULT_SETTINGS.tui.optionsWidth },
+  { key: "tui.filesShare", parse: parseFilesShare, default: DEFAULT_SETTINGS.tui.filesShare },
 ];
 
 /** Read a dotted key path off a Settings object. */

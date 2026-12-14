@@ -162,6 +162,7 @@ const PANE_LABELS: Record<string, string> = {
   files: "Files",
   queue: "Queue",
   options: "Options",
+  log: "Log",
   list: "List",
   actions: "Actions",
 };
@@ -571,15 +572,15 @@ export function createTuiApp(renderer: CliRenderer, startDir: string, deps: TuiD
 
   function focus(pane: string): void {
     if (state.focus === pane) return;
-    let blurred = false;
     if (state.focus === "files" && pane !== "files" && state.filterMode) {
       state.filterMode = false;
       currentScreen?.onBlur?.();
-      blurred = true;
     }
     state.focus = pane;
     applyFocus();
-    if (blurred) currentScreen?.render();
+    // Focus changes what panes paint (cursor markers, dim log header); a full
+    // screen render keeps those in sync in one pass.
+    currentScreen?.render();
     renderer.requestRender();
   }
 

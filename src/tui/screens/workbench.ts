@@ -61,6 +61,8 @@ const BACKEND_PREFERENCE = [
 
 const ENHANCER_PREFERENCE = ["basic", "deepfilternet", "unise"] as const;
 const DFN_ATTEN_VALUES = ["off", "6", "12", "20"] as const;
+const OPTIONS_WIDTH_PRESETS = [34, 42, 48, 56, 64, 72] as const;
+const FILES_SHARE_PRESETS = [0.4, 0.5, 0.6, 0.7] as const;
 
 /**
  * The work screens: a file browser + staged queue on the left, the run
@@ -121,14 +123,19 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   const p = () => ctx.palette();
 
   // --- Pane width estimates (before Yoga first layout) -------------------------
-  function estimatedPaneWidths(): { filesW: number; queueW: number; optionsW: number } {
+  function estimatedPaneWidths(measuredLeftW?: number): { filesW: number; queueW: number; optionsW: number } {
     const railW = renderer.width < 96 ? 14 : 16;
-    const optionsW = renderer.width >= 130 ? 48 : renderer.width < 96 ? 34 : 42;
-    const leftW = Math.max(22, renderer.width - railW - optionsW);
+    // Saved width wins; otherwise the width follows the terminal size. The
+    // clamp keeps room for the 22/24-column minimums of Files and Queue.
+    const autoOptionsW = renderer.width >= 130 ? 48 : renderer.width < 96 ? 34 : 42;
+    const maxOptionsW = Math.max(34, renderer.width - railW - 46);
+    const optionsW = Math.min(Math.max(30, state.settings.tui.optionsWidth ?? autoOptionsW), maxOptionsW);
+    const leftW = measuredLeftW ?? Math.max(22, renderer.width - railW - optionsW);
     if (renderer.width >= 150) {
-      const filesW = Math.floor(leftW * 0.6);
-      const queueW = leftW - filesW;
-      return { filesW, queueW, optionsW };
+      const share = Math.min(0.75, Math.max(0.35, state.settings.tui.filesShare ?? 0.6));
+      const usable = Math.max(46, leftW);
+      const filesW = Math.min(Math.max(22, Math.floor(usable * share)), usable - 24);
+      return { filesW, queueW: usable - filesW, optionsW };
     }
     return { filesW: leftW, queueW: leftW, optionsW };
   }
@@ -153,12 +160,62 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   }
 
   function optionsVisibleCount(): number {
-    return Math.min(12, Math.max(4, renderer.height - 13 - (isSelectedUnavailable() ? 1 : 0)));
+    return Math.min(14, Math.max(4, renderer.height - logStripHeight() - 12 - (isSelectedUnavailable() ? 1 : 0)));
+  }
+
+  // --- Log strip fold and pane sizing ------------------------------------------------
+  /** null = follow the terminal height (expanded when it can spare the rows). */
+  let logExpanded: boolean | null = null;
+
+  function logExpandedEffective(): boolean {
+    return logExpanded ?? renderer.height >= 28;
+  }
+
+  function logStripHeight(): number {
+    return logExpandedEffective() ? 1 + logExpandedInnerHeight() : 1;
+  }
+
+  function logExpandedInnerHeight(): number {
+    return Math.min(12, Math.max(3, Math.floor((renderer.height - 6) / 3)));
+  }
+
+  /** Files pane height when Files/Queue stack: 60% of the rows left by the log. */
+  function filesStackHeight(): number {
+    return Math.max(4, Math.floor((renderer.height - 2 - logStripHeight()) * 0.6));
+  }
+
+  function toggleLog(): void {
+    logExpanded = !logExpandedEffective();
+    relayout();
+    renderLog();
+    renderer.requestRender();
+  }
+
+  function cycleOptionsWidth(direction: 1 | -1): void {
+    const current = state.settings.tui.optionsWidth ?? estimatedPaneWidths().optionsW;
+    host.updateSettings(draft => {
+      draft.tui.optionsWidth = nextPreset(current, direction, OPTIONS_WIDTH_PRESETS);
+    });
+  }
+
+  function cycleFilesWidth(direction: 1 | -1): void {
+    const current = state.settings.tui.filesShare ?? 0.6;
+    host.updateSettings(draft => {
+      draft.tui.filesShare = nextPreset(current, direction, FILES_SHARE_PRESETS);
+    });
+  }
+
+  /** Widening the queue is narrowing Files; both share the same preset ladder. */
+  function nextPreset(current: number, direction: 1 | -1, presets: readonly number[]): number {
+    if (direction === 1) return presets.find(width => width > current) ?? presets[presets.length - 1]!;
+    const below = presets.filter(width => width < current);
+    return below.length > 0 ? below[below.length - 1]! : presets[0]!;
   }
 
   // --- Structure ---------------------------------------------------------------
   const initialWidths = estimatedPaneWidths();
-  const root = new BoxRenderable(renderer, { flexDirection: "row", flexGrow: 1 });
+  const root = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
+  const contentRow = new BoxRenderable(renderer, { flexDirection: "row", flexGrow: 1 });
   const filesColumn = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 3, minWidth: 22 });
   const filesPane = makePane(ctx, {
     id: "files",
@@ -270,7 +327,6 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   const infoLine = new TextRenderable(renderer, { content: "", overflow: "hidden", wrapMode: "none" });
   const meterLine = new TextRenderable(renderer, { content: "", overflow: "hidden", wrapMode: "none" });
   const stepLineText = new TextRenderable(renderer, { content: "", overflow: "hidden", wrapMode: "none" });
-  const logContainer = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
   const logHeader = new TextRenderable(renderer, {
     content: "─ Log ──────────────────────────",
     fg: toneColor(p(), "dim"),
@@ -278,10 +334,22 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     overflow: "hidden",
     wrapMode: "none",
   });
+  logHeader.onMouseDown = () => toggleLog();
+  logHeader.onMouseOver = () => renderer.setMousePointer("pointer");
+  logHeader.onMouseOut = () => renderer.setMousePointer("default");
   const logHost = new BoxRenderable(renderer, { flexDirection: "column", flexGrow: 1 });
   const logLines: TextRenderable[] = [];
-  logContainer.add(logHeader);
-  logContainer.add(logHost);
+  // Full-width strip under Files/Queue and Options; the header row doubles as
+  // the fold toggle and shows the latest entry while collapsed.
+  const logStrip = new BoxRenderable(renderer, { flexDirection: "column", width: "100%", height: 1 });
+  logStrip.add(logHeader);
+  logStrip.add(logHost);
+  logStrip.onMouseScroll = (event) => {
+    const scroll = event.scroll;
+    if (!scroll) return;
+    const step = Math.max(1, scroll.delta);
+    scrollLog(scroll.direction === "up" ? step : -step);
+  };
 
   optionsPane.add(optionsListHost);
   optionsPane.add(readinessLine);
@@ -291,16 +359,30 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   optionsPane.add(infoLine);
   optionsPane.add(meterLine);
   optionsPane.add(stepLineText);
-  optionsPane.add(logContainer);
 
   let layoutMode: "row" | "column" | null = null;
   function relayout(): void {
-    optionsPane.width = estimatedPaneWidths().optionsW;
+    // Row text keeps its full padded length and OpenTUI derives flex basis
+    // from content, so leaving the panes to flex lets the files pane eat the
+    // whole row and drop the queue pane onto the options pane. Pin the split
+    // from settings (measured column width once laid out, estimate before).
+    const columnW = Math.floor(filesColumn.width);
+    const widths = estimatedPaneWidths(columnW >= 30 ? columnW : undefined);
+    optionsPane.width = widths.optionsW;
+    logStrip.height = logStripHeight();
     const wide = renderer.width >= 150;
     const wanted: "row" | "column" = wide ? "row" : "column";
+    if (wanted === "row") {
+      filesPane.width = widths.filesW;
+      queuePane.width = widths.queueW;
+    } else {
+      // Stack mode stretches the panes; explicit widths would fight it.
+      filesPane.width = "auto";
+      queuePane.width = "auto";
+    }
     if (layoutMode === wanted) {
       if (wanted === "column") {
-        filesPane.height = Math.max(4, Math.floor((renderer.height - 2) * 0.6));
+        filesPane.height = filesStackHeight();
       }
       return;
     }
@@ -314,7 +396,7 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       queuePane.minWidth = 24;
     } else {
       filesColumn.flexDirection = "column";
-      filesPane.height = Math.max(4, Math.floor((renderer.height - 2) * 0.6));
+      filesPane.height = filesStackHeight();
       queuePane.height = "auto";
       queuePane.minWidth = undefined;
     }
@@ -1670,8 +1752,6 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       "workbench.useReadyEngine": () => {
         switchToReadyEngine();
       },
-      "workbench.logUp": () => scrollLog(1),
-      "workbench.logDown": () => scrollLog(-1),
       "run.start": () => {
         void startRun(false);
       },
@@ -1687,6 +1767,42 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       },
     };
   }
+  function logPaneCommands(): Record<string, () => void> {
+    return {
+      "list.up": () => scrollLog(1),
+      "list.down": () => scrollLog(-1),
+      "list.pageUp": () => scrollLog(Math.max(1, logVisibleLines())),
+      "list.pageDown": () => scrollLog(-Math.max(1, logVisibleLines())),
+      "list.home": () => {
+        state.logOffset = Math.max(0, state.logs.length - Math.max(1, logVisibleLines()));
+        renderLog();
+        renderer.requestRender();
+      },
+      "list.end": () => {
+        state.logOffset = 0;
+        renderLog();
+        renderer.requestRender();
+      },
+      "workbench.logToggle": toggleLog,
+    };
+  }
+
+  /** `[` / `]` resize whatever pane has focus: options width or the Files/Queue split. */
+  function layoutCommands(): Record<string, () => void> {
+    return {
+      "workbench.shrink": () => {
+        if (state.focus === "options") cycleOptionsWidth(-1);
+        else if (state.focus === "queue") cycleFilesWidth(1);
+        else cycleFilesWidth(-1);
+      },
+      "workbench.widen": () => {
+        if (state.focus === "options") cycleOptionsWidth(1);
+        else if (state.focus === "queue") cycleFilesWidth(-1);
+        else cycleFilesWidth(1);
+      },
+    };
+  }
+
   // --- Filter input ------------------------------------------------------------------------------
   filesInput.on(InputRenderableEvents.INPUT, (value: string) => {
     state.filter = value;
@@ -1771,17 +1887,17 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     } else {
       stepLineText.visible = false;
     }
-
-    renderLog();
   }
 
   function logVisibleLines(): number {
+    if (!logExpandedEffective()) return 0;
     const measured = Math.floor(logHost.height);
     if (measured > 0) return Math.max(1, measured);
-    return Math.max(3, renderer.height - optionsVisibleCount() - 15);
+    return logExpandedInnerHeight();
   }
 
   function scrollLog(delta: number): void {
+    if (!logExpandedEffective()) return;
     const maxOffset = Math.max(0, state.logs.length - logVisibleLines());
     const next = Math.min(maxOffset, Math.max(0, state.logOffset + delta));
     if (next === state.logOffset) return;
@@ -1792,13 +1908,22 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
 
   function renderLog(): void {
     const palette = p();
+    const expanded = logExpandedEffective();
     const visible = logVisibleLines();
-    state.logOffset = Math.min(state.logOffset, Math.max(0, state.logs.length - visible));
+    state.logOffset = expanded
+      ? Math.min(state.logOffset, Math.max(0, state.logs.length - visible))
+      : 0;
 
-    const headerWidth = Math.max(10, optionsPaneInnerWidth());
-    const label = state.logOffset > 0 ? `─ Log (+${state.logOffset}) ` : "─ Log ";
-    logHeader.content = `${label}${"─".repeat(Math.max(1, headerWidth - label.length))}`;
-    logHeader.fg = toneColor(palette, "dim");
+    const stripWidth = Math.max(10, Math.floor(logStrip.width) || renderer.width - (renderer.width < 96 ? 14 : 16));
+    logHeader.fg = toneColor(palette, state.focus === "log" ? "accent" : "dim");
+    if (!expanded) {
+      // The folded strip still reports: the header carries the latest entry.
+      const last = state.logs[state.logs.length - 1] ?? "Ready.";
+      logHeader.content = truncateEnd(`─ Log ─ ${last}`, stripWidth);
+    } else {
+      const label = state.logOffset > 0 ? `─ Log (+${state.logOffset}) ` : "─ Log ";
+      logHeader.content = `${label}${"─".repeat(Math.max(1, stripWidth - label.length))}`;
+    }
 
     const end = state.logs.length - state.logOffset;
     const slice = state.logs.slice(Math.max(0, end - visible), end);
@@ -1842,13 +1967,6 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     }
   }
 
-  logContainer.onMouseScroll = (event) => {
-    const scroll = event.scroll;
-    if (!scroll) return;
-    const step = Math.max(1, scroll.delta);
-    scrollLog(scroll.direction === "up" ? step : -step);
-  };
-
   let parentBox: BoxRenderable | null = null;
 
   let rendering = false;
@@ -1860,6 +1978,7 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       renderFiles();
       renderQueue();
       renderOptions();
+      renderLog();
       renderer.requestRender();
     } finally {
       rendering = false;
@@ -1873,18 +1992,23 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
 
   const screen: Screen = {
     id: mode,
-    panes: ["files", "queue", "options"],
+    panes: ["files", "queue", "options", "log"],
     mount(hostBox: BoxRenderable): void {
       parentBox = hostBox;
       ctx.register("files", filesPane);
       ctx.register("queue", queuePane);
       ctx.register("options", optionsPane);
-      ctx.register("log", logContainer);
+      // Register the header line, not the strip box: applyFocus assigns
+      // borderColor to registered boxes, and on a BoxRenderable that turns the
+      // border on, wrapping this borderless strip in a frame.
+      ctx.register("log", logHeader);
       ctx.register("button:start", startButton);
       relayout();
       hostBox.add(root);
-      root.add(filesColumn);
-      root.add(optionsPane);
+      root.add(contentRow);
+      root.add(logStrip);
+      contentRow.add(filesColumn);
+      contentRow.add(optionsPane);
     },
     destroy(): void {
       lastFilesW = -1;
@@ -1900,8 +2024,10 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       ctx.unregister("options");
       ctx.unregister("log");
       ctx.unregister("button:start");
-      if (filesColumn.parent === root) root.remove(filesColumn);
-      if (optionsPane.parent === root) root.remove(optionsPane);
+      if (filesColumn.parent === contentRow) contentRow.remove(filesColumn);
+      if (optionsPane.parent === contentRow) contentRow.remove(optionsPane);
+      if (contentRow.parent === root) root.remove(contentRow);
+      if (logStrip.parent === root) root.remove(logStrip);
       if (parentBox && root.parent === parentBox) parentBox.remove(root);
     },
     render(): void {
@@ -1915,12 +2041,20 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
       filesInput.blur();
     },
     commands(): Record<string, () => void> {
-      const base = { ...filesPaneCommands(), ...queuePaneCommands(), ...optionsPaneCommands() };
+      const base = {
+        ...filesPaneCommands(),
+        ...queuePaneCommands(),
+        ...optionsPaneCommands(),
+        ...logPaneCommands(),
+        ...layoutCommands(),
+      };
       const focused = state.focus === "files"
         ? filesPaneCommands()
         : state.focus === "queue"
           ? queuePaneCommands()
-          : optionsPaneCommands();
+          : state.focus === "log"
+            ? logPaneCommands()
+            : optionsPaneCommands();
       const all = { ...base, ...focused };
       if (state.filterMode) {
         all["list.up"] = () => {
@@ -1983,6 +2117,7 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
   filesPane.onSizeChange = refit;
   queuePane.onSizeChange = refit;
   optionsPane.onSizeChange = refit;
+  logStrip.onSizeChange = refit;
   const prevOptionsListResize = optionsListHost.onSizeChange;
   optionsListHost.onSizeChange = () => {
     prevOptionsListResize?.();

@@ -73,6 +73,9 @@ export const COMMANDS: readonly Command[] = [
   { id: "workbench.useReadyEngine", title: "Switch to ready engine", group: "Options", available: state => state.doctor !== null && state.hasReadyAlternative === true },
   { id: "workbench.logUp", title: "Scroll log up", group: "Options" },
   { id: "workbench.logDown", title: "Scroll log down", group: "Options" },
+  { id: "workbench.logToggle", title: "Collapse or expand log", group: "Options" },
+  { id: "workbench.shrink", title: "Shrink focused pane", group: "Options" },
+  { id: "workbench.widen", title: "Widen focused pane", group: "Options" },
   { id: "run.start", title: "Start", group: "Options", available: state => state.job === null && state.items.some(item => item.status === "pending" || item.status === "failed") },
   { id: "run.rerunAll", title: "Run everything again", group: "Options", available: state => state.job === null && state.items.length > 0 },
   { id: "run.cancel", title: "Stop", group: "Options", available: state => state.job?.kind === "run" },
@@ -174,11 +177,19 @@ export const BINDINGS: readonly Binding[] = [
   { context: "workbench", key: "c", command: "run.cancel" },
   { context: "workbench", key: "F", command: "workbench.fixInSetup" },
   { context: "workbench", key: "S", command: "workbench.useReadyEngine" },
-  { context: "workbench", key: "[", command: "workbench.logUp" },
-  { context: "workbench", key: "]", command: "workbench.logDown" },
+  { context: "workbench", key: "L", command: "workbench.logToggle" },
   { context: "workbench", key: "o", command: "queue.openOutput" },
   { context: "workbench", key: "v", command: "queue.view" },
   { context: "workbench", key: "escape", command: "app.escape" },
+  // workbench: log
+  ...nav("workbench", "log"),
+  // workbench: pane sizing ([ / ] on the focused pane)
+  { context: "workbench", pane: "files", key: "[", command: "workbench.shrink" },
+  { context: "workbench", pane: "files", key: "]", command: "workbench.widen" },
+  { context: "workbench", pane: "queue", key: "[", command: "workbench.shrink" },
+  { context: "workbench", pane: "queue", key: "]", command: "workbench.widen" },
+  { context: "workbench", pane: "options", key: "[", command: "workbench.shrink" },
+  { context: "workbench", pane: "options", key: "]", command: "workbench.widen" },
   // models
   ...nav("models", "list"),
   { context: "models", pane: "list", key: "backspace", command: "models.delete" },
@@ -260,8 +271,9 @@ const HINTS: Record<string, HintRow[]> = {
     ["space", "Remove"], ["X", "Clear"], ["v", "View"], ["o", "Open output"], ["y", "Copy path"], ["↑↓", "Move"],
   ],
   "workbench:options": [
-    ["←→", "Change"], ["enter", "Edit"], ["r", "Start"], ["R", "Rerun all"], ["[ ]", "Log"], ["↑↓", "Move"],
+    ["←→", "Change"], ["enter", "Edit"], ["r", "Start"], ["R", "Rerun all"], ["[ ]", "Size"], ["↑↓", "Move"],
   ],
+  "workbench:log": [["↑↓", "Scroll"], ["L", "Fold"], ["home/end", "Ends"]],
   "models:list": [
     ["d", "Download"], ["s", "Use"], ["r", "Scan"], ["D", "Deep"],
     ["v", "Verify"], ["C", "Cache"], ["X", "Delete"], ["x", "Others"], ["↑↓", "Move"],
