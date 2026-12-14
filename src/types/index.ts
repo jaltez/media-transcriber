@@ -94,6 +94,8 @@ export interface TranscriptSegment {
   txtFile: string | null;
   srtFile: string | null;
   partNumber: number;
+  /** Non-fatal advisories about this part's audio (e.g. skipped stretches) */
+  warnings?: string[];
 }
 
 /** Result from processing a single input file */
@@ -108,6 +110,8 @@ export interface FileResult {
   model: string;
   success: boolean;
   error?: string;
+  /** Non-fatal advisories (e.g. stretches of audio the backend skipped) */
+  warnings?: string[];
   /** Enhancement report, present when an enhancer ran on this file */
   enhancement?: EnhancementReport;
 }

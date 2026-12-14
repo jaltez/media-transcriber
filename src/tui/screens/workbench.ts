@@ -8,8 +8,9 @@ import {
   type TextChunk,
 } from "@opentui/core";
 import { existsSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { basename, dirname, extname, resolve } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { cacheDirPath } from "../../deps/cache.js";
 import { getBackend, listBackends, registerBuiltinBackends } from "../../backends/registry.js";
 import { describeModelResolution } from "../../cli/model-status.js";
 import { TRANSCRIBE_ENHANCERS } from "../../config/settings.js";
@@ -1298,6 +1299,50 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     host.cancelJob();
   }
 
+  /** The log pane clips long lines, so split text into wrapped, scrollable rows. */
+  function pushWrappedLog(text: string): void {
+    const width = Math.max(28, optionsPaneInnerWidth() - 2);
+    for (const raw of text.split(/\r?\n/)) {
+      if (raw.length <= width) {
+        host.pushLog(raw);
+        continue;
+      }
+      const maxRows = 12;
+      for (let i = 0, row = 0; i < raw.length && row < maxRows; i += width, row += 1) {
+        host.pushLog(raw.slice(i, i + width));
+      }
+      if (raw.length > width * maxRows) {
+        host.pushLog(`${SYM.ellipsis} full text: press v on the file`);
+      }
+    }
+  }
+
+  /**
+   * Copy the whole run's log pane plus each failure's full stderr to a
+   * file, so failures stay extractable after the TUI closes.
+   */
+  async function persistRunLog(mode: string, failures: Array<{ target: string; error: string; stderr?: string }>): Promise<void> {
+    try {
+      const dir = join(cacheDirPath(), "logs");
+      await mkdir(dir, { recursive: true });
+      const path = join(dir, "last-run.log");
+      const sections = failures.map(entry => [
+        `── ${basename(entry.target)} ──`,
+        entry.error,
+        ...(entry.stderr?.trim() ? ["", "--- child stderr ---", entry.stderr.trim()] : []),
+      ].join("\n"));
+      const body = [
+        `media-transcriber ${mode} run — ${new Date().toISOString()}`,
+        ...state.logs,
+        ...(sections.length > 0 ? ["", ...sections] : []),
+      ].join("\n") + "\n";
+      await writeFile(path, body, "utf-8");
+      host.pushLog(`run log written: ${path}`);
+    } catch {
+      // cache dir not writable — the log pane keeps the details
+    }
+  }
+
   async function startRun(forceAll: boolean): Promise<void> {
     if (state.run.active || state.job) {
       if (state.job) host.toast(`Wait for ${state.job.label} to finish, or stop it with c`, "warn");
@@ -1329,6 +1374,7 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
     let ok = 0;
     let failed = 0;
     let cancelled = 0;
+    const failures: Array<{ target: string; error: string; stderr?: string }> = [];
 
     for (const target of targets) {
       if (state.runCancelled) break;
@@ -1379,6 +1425,9 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
             error: undefined,
           };
         }
+        for (const warning of outcome.warnings ?? []) {
+          host.pushLog(`${SYM.warning} ${basename(target)}: ${warning}`);
+        }
         ok += 1;
       } else {
         const stderrFallback = firstMeaningfulStderrLine(result.stderr);
@@ -1390,7 +1439,8 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
             error: errorMsg,
           };
         }
-        host.pushLog(`${SYM.failed} ${basename(target)}: ${errorMsg}`);
+        pushWrappedLog(`${SYM.failed} ${basename(target)}: ${errorMsg}`);
+        failures.push({ target, error: errorMsg, stderr: result.stderr });
         failed += 1;
       }
       state.run.done += 1;
@@ -1400,6 +1450,7 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
 
     const run = state.run;
     state.run = { ...run, active: false, fileFraction: 0, lastStep: "" };
+    await persistRunLog(mode, failures);
     const summaryParts = [`${ok} ok`];
     if (failed > 0) summaryParts.push(`${failed} failed`);
     if (cancelled > 0) summaryParts.push(`${cancelled} cancelled`);
@@ -1779,9 +1830,11 @@ function makeWorkbenchScreen(host: ScreenHost, mode: "transcribe" | "enhance"): 
           ? "ok"
           : text.startsWith(SYM.failed)
             ? "err"
-            : text.startsWith(SYM.running)
-              ? "accent"
-              : "dim";
+            : text.startsWith(SYM.warning)
+              ? "warn"
+              : text.startsWith(SYM.running)
+                ? "accent"
+                : "dim";
         node.content = text;
         node.fg = toneColor(palette, tone);
         node.visible = true;

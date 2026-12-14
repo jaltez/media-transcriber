@@ -372,6 +372,8 @@ export interface RunOutcome {
   outputs: string[];
   reportPath?: string;
   error?: string;
+  /** Non-fatal advisories from the backend (e.g. skipped audio stretches) */
+  warnings?: string[];
 }
 
 /** Path of the <name>_enhancement.json report written next to an enhanced file. */
@@ -394,6 +396,7 @@ export function parseRunOutcome(stdout: string): RunOutcome {
       files?: Array<{
         success: boolean;
         error?: string;
+        warnings?: string[];
         output?: { txt?: string | null; srt?: string | null };
         enhancement?: { outputFile?: string };
       }>;
@@ -415,6 +418,7 @@ export function parseRunOutcome(stdout: string): RunOutcome {
       output: outputs[0],
       outputs,
       reportPath: enhanced ? enhancementReportPath(enhanced) : undefined,
+      ...(file.warnings && file.warnings.length > 0 ? { warnings: file.warnings } : {}),
     };
   } catch {
     return { success: false, outputs: [], error: "unreadable child output" };

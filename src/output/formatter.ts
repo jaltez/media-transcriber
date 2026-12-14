@@ -1,5 +1,5 @@
 import pc from "picocolors";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import type { BatchResult, ProgressEvent } from "../types/index.js";
 
 /**
@@ -31,6 +31,17 @@ export function formatHuman(result: BatchResult): string {
     }
   } else {
     lines.push(`${pc.gray("Failed:")}       0`);
+  }
+
+  const warned = result.files.filter((f) => f.success && (f.warnings?.length ?? 0) > 0);
+  if (warned.length > 0) {
+    lines.push("");
+    lines.push(pc.yellow("Warnings:"));
+    for (const file of warned) {
+      for (const warning of file.warnings ?? []) {
+        lines.push(pc.yellow(`  - ${basename(file.input)}: ${warning}`));
+      }
+    }
   }
 
   const elapsed = (result.summary.elapsed / 1000).toFixed(1);

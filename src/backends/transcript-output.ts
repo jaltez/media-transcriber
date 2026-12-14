@@ -7,6 +7,8 @@ import { buildSrtFromSegments, type TimedTextSegment } from "../pipeline/transcr
 export interface TranscriptPayload {
   text?: string;
   segments?: TimedTextSegment[];
+  /** Non-fatal advisories about the audio (e.g. skipped stretches) */
+  warnings?: string[];
 }
 
 /**
@@ -32,5 +34,10 @@ export async function writeTranscriptOutputs(
     await writeFile(srtFile, buildSrtFromSegments(segments), "utf-8");
   }
 
-  return { txtFile, srtFile, partNumber: 0 };
+  return {
+    txtFile,
+    srtFile,
+    partNumber: 0,
+    ...(payload.warnings && payload.warnings.length > 0 ? { warnings: payload.warnings } : {}),
+  };
 }

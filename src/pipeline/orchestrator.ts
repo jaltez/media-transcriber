@@ -407,6 +407,12 @@ async function processFile(
       });
     }
 
+    // Parts of a split file repeat the same advisories with part numbers; a
+    // single-part file passes them through untouched.
+    const warnings = transcriptParts.flatMap((part, i) =>
+      (part.warnings ?? []).map(warning => audioFiles.length > 1 ? `part ${i + 1}: ${warning}` : warning),
+    );
+
     onProgress({ event: "file_complete", file: filePath, success: true });
 
     return {
@@ -416,6 +422,7 @@ async function processFile(
       backend: backend.name,
       model: config.whisperModel,
       success: true,
+      ...(warnings.length > 0 ? { warnings } : {}),
       ...(enhancementReport ? { enhancement: enhancementReport } : {}),
     };
   } catch (err) {

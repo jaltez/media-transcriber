@@ -745,7 +745,11 @@ Examples:
       }
       if (result.success) {
         const outputs = [result.output.txt, result.output.srt].filter(Boolean).join(", ");
-        console.error(pc.green(`\n✓ Transcription complete → ${outputs} (${elapsed}s)\n`));
+        console.error(pc.green(`\n✓ Transcription complete → ${outputs} (${elapsed}s)`));
+        for (const warning of result.warnings ?? []) {
+          console.error(pc.yellow(`▲ ${warning}`));
+        }
+        console.error("");
       } else {
         console.error(pc.red(`\n✗ Transcription failed: ${result.error}\n`));
       }

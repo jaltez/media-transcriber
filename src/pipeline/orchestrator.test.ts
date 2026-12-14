@@ -185,6 +185,57 @@ describe("findInputFiles and runPipeline", () => {
     expect(existsSync(siblingRunDir)).toBe(true);
   });
 
+  it("carries backend warnings into the file result", async () => {
+    const inputDir = join(root, "warn-in");
+    const outDir = join(inputDir, "out");
+    const tempDir = join(inputDir, ".temp");
+    await mkdir(inputDir, { recursive: true });
+    const file = join(inputDir, "call.mp3");
+    await writeFile(file, "audio");
+
+    const backend: TranscriptionBackend = {
+      name: "stub",
+      displayName: "Stub",
+      defaultModel: "stub-model",
+      init() {},
+      async checkAvailability() {
+        return { available: true, name: "stub" };
+      },
+      supportedModels() {
+        return ["stub-model"];
+      },
+      capabilities() {
+        return {};
+      },
+      async transcribe({ outputDir }) {
+        await mkdir(outputDir, { recursive: true });
+        const txtFile = join(outputDir, "out.txt");
+        await writeFile(txtFile, "partial transcript");
+        return {
+          txtFile,
+          srtFile: null,
+          partNumber: 1,
+          warnings: ["2:00-2:30 (30s) skipped: the decoder hit its generation cap"],
+        };
+      },
+    };
+
+    const result = await runPipeline(
+      {
+        ...defaultConfig,
+        inputFolder: inputDir,
+        outputFolder: outDir,
+        tempFolder: tempDir,
+        outputFormats: ["txt"],
+        enhancer: "none",
+      },
+      backend,
+    );
+
+    expect(result.summary.successful).toBe(1);
+    expect(result.files[0]!.warnings).toEqual(["2:00-2:30 (30s) skipped: the decoder hit its generation cap"]);
+  });
+
   it("createRunTempFolder and cleanupRunTemp preserve sibling files in a pre-existing temp folder", async () => {
     const baseTemp = join(root, "temp");
     const preExistingFile = join(baseTemp, "user-keep.txt");

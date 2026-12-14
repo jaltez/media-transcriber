@@ -374,6 +374,14 @@ describe("parseRunOutcome", () => {
     expect(outcome.reportPath).toBeUndefined();
   });
 
+  it("carries backend warnings through a successful run", () => {
+    const outcome = parseRunOutcome(
+      '{"files":[{"success":true,"output":{"txt":"/o/clip.txt"},"warnings":["2:04-2:06 (2s) skipped: the decoder hit its generation cap"]}]}',
+    );
+    expect(outcome.warnings).toEqual(["2:04-2:06 (2s) skipped: the decoder hit its generation cap"]);
+    expect(parseRunOutcome('{"files":[{"success":true}]}').warnings).toBeUndefined();
+  });
+
   it("rejects non-JSON child output", () => {
     expect(parseRunOutcome("ffmpeg died")).toEqual({ success: false, outputs: [], error: "unreadable child output" });
   });

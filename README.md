@@ -98,6 +98,9 @@ media-transcriber transcribe ./data/input ./data/output --keep-temp
 media-transcriber transcribe ./data/input ./data/output -f srt
 media-transcriber transcribe ./data/input ./data/output --json
 ```
+
+**Skipped stretches and run log.** The `transcribe-cpp` runtime segments audio itself; a stretch its decoder cannot finish (its generation cap, typically continuous music or noise) is retried in smaller pieces and, if it still fails, skipped — the rest of the file still transcribes, and the skip is reported as a `▲` warning in the TUI log (and `warnings` per file in `--json`). Every workbench run also writes `logs/last-run.log` under the platform cache directory (`~/.cache/media-transcriber` on Linux) with the full log plus each failure's child stderr.
+
 ### Doctor
 
 Check readiness for your saved or selected transcription path. `doctor` loads your saved `transcribe.backend` and `transcribe.enhancer` defaults unless overridden with flags. Local enhancer availability is always shown (remote enhancers are only probed with `--enhancer <name>` or `--all`, and skipped under `--all --no-remote`, so a plain `doctor` makes no network requests); a selected enhancer or a broken model path fails readiness.

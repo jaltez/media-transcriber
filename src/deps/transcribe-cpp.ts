@@ -83,10 +83,21 @@ FRAME_SECONDS = 0.02
 # part of the recording. Windows are cut in the middle of one.
 MIN_PAUSE_SECONDS = 0.4
 PAUSE_RELATIVE_LEVEL = 0.05
+# Shortest stretch still retried after a decoder cap: continuous music or
+# noise shorter than this is skipped instead of retried as halves.
+MIN_WINDOW_SECONDS = 30.0
+SKIPPED_RANGES = []
 
 def fail(message):
     print(message, file=sys.stderr)
     sys.exit(1)
+
+def warn(message):
+    print("transcribe.cpp: " + message, file=sys.stderr)
+
+def clock(seconds):
+    total = int(round(seconds))
+    return str(total // 60) + ":" + format(total % 60, "02d")
 
 def parse_args(argv):
     flags = ("--model", "--device", "--output", "--style", "--language")
@@ -183,6 +194,50 @@ def join_text(parts):
         text += part
     return text
 
+def run_slice(session, pcm, start, end, run_options):
+    # One windows() slice. Word times are relative to the slice start.
+    offset = start / 16000.0
+    result = session.run(pcm[start:end], **run_options)
+    words = [
+        {"word": word.text, "start": word.t0_ms / 1000.0, "end": word.t1_ms / 1000.0}
+        for word in result.words
+    ]
+    cues = []
+    if words:
+        cues.extend(
+            {"start": offset + cue["start"], "end": offset + cue["end"], "text": cue["text"]}
+            for cue in group_words(words)
+        )
+    else:
+        # Word timing can fail on a stretch; its coarse pieces still place the text.
+        cues.extend(
+            {"start": offset + piece.t0_ms / 1000.0, "end": offset + piece.t1_ms / 1000.0, "text": piece.text.strip()}
+            for piece in result.segments if piece.text.strip()
+        )
+    return ([result.text.strip()] if result.text.strip() else []), cues
+
+def transcribe_slice(session, pcm, start, end, run_options):
+    # A decoder cap truncation aborts the whole session.run call, so it is
+    # chased down the audio: the slice is retried as halves, and a stretch is
+    # skipped only once it is already short (continuous music or noise is the
+    # usual cause; speech recovers well before that point).
+    import transcribe_cpp
+    offset = start / 16000.0
+    end_seconds = end / 16000.0
+    try:
+        return run_slice(session, pcm, start, end, run_options)
+    except transcribe_cpp.OutputTruncated:
+        length = end_seconds - offset
+        if length <= MIN_WINDOW_SECONDS:
+            SKIPPED_RANGES.append((offset, end_seconds))
+            warn("skipped " + clock(offset) + "-" + clock(end_seconds) + " (" + format(round(length), "d") + "s): the decoder hit its generation cap before end-of-text")
+            return [], []
+        warn("decoder cap hit on a " + format(round(length), "d") + "s stretch (" + clock(offset) + "-" + clock(end_seconds) + "); retrying it as halves")
+        mid = (start + end) // 2
+        left = transcribe_slice(session, pcm, start, mid, run_options)
+        right = transcribe_slice(session, pcm, mid, end, run_options)
+        return left[0] + right[0], left[1] + right[1]
+
 def transcribe(transcribe_cpp, model_path, backend, pcm, bounds, style, language, total_seconds):
     model = transcribe_cpp.Model(model_path, backend=backend)
     run_options = {"timestamps": "word"}
@@ -194,25 +249,9 @@ def transcribe(transcribe_cpp, model_path, backend, pcm, bounds, style, language
     cues = []
     with model.session() as session:
         for start, end in bounds:
-            offset = start / 16000.0
-            result = session.run(pcm[start:end], **run_options)
-            words = [
-                {"word": word.text, "start": word.t0_ms / 1000.0, "end": word.t1_ms / 1000.0}
-                for word in result.words
-            ]
-            if words:
-                cues.extend(
-                    {"start": offset + cue["start"], "end": offset + cue["end"], "text": cue["text"]}
-                    for cue in group_words(words)
-                )
-            else:
-                # Word timing can fail on a stretch; its coarse pieces still place the text.
-                cues.extend(
-                    {"start": offset + piece.t0_ms / 1000.0, "end": offset + piece.t1_ms / 1000.0, "text": piece.text.strip()}
-                    for piece in result.segments if piece.text.strip()
-                )
-            if result.text.strip():
-                text_parts.append(result.text.strip())
+            part, part_cues = transcribe_slice(session, pcm, start, end, run_options)
+            text_parts.extend(part)
+            cues.extend(part_cues)
             report(end / 16000.0, total_seconds)
     return join_text(text_parts), cues, model.device.kind
 
@@ -246,6 +285,11 @@ def main():
             os.remove(pcm_path)
 
     payload = {"text": text, "segments": cues, "device": device}
+    if SKIPPED_RANGES:
+        payload["warnings"] = [
+            clock(start) + "-" + clock(end) + " (" + format(round(end - start), "d") + "s) skipped: the decoder hit its generation cap (often continuous music or noise)"
+            for start, end in SKIPPED_RANGES
+        ]
     with open(output_path, "w", encoding="utf-8") as target:
         json.dump(payload, target, ensure_ascii=False)
 
@@ -255,6 +299,18 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as error:
+        # Known runtime errors get a one-line report; anything else keeps the traceback.
+        try:
+            import transcribe_cpp
+            if isinstance(error, transcribe_cpp.TranscribeError):
+                hint = ""
+                if isinstance(error, transcribe_cpp.OutputTruncated):
+                    hint = " (the decoder hit its generation cap on a stretch of this audio; continuous music or noise is the usual cause)"
+                elif isinstance(error, transcribe_cpp.OutOfMemory):
+                    hint = " (try --device cpu, or free up GPU memory)"
+                fail(type(error).__name__ + ": " + str(error) + hint)
+        except ImportError:
+            pass
         import traceback
         traceback.print_exc()
         sys.exit(1)
